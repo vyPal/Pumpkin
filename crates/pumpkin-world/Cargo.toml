@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+portable-atomic.workspace = true
 pumpkin-nbt.workspace = true
 pumpkin-util.workspace = true
 pumpkin-config.workspace = true
@@ -49,7 +50,6 @@ rayon.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
 rand.workspace = true
 rustc-hash.workspace = true
-slotmap.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
@@ -58,31 +58,6 @@ criterion = { workspace = true, features = ["html_reports", "async_tokio"] }
 [[bench]]
 name = "chunk"
 harness = false
-
-[[bench]]
-name = "chunk_io"
-harness = false
-
-[[bench]]
-name = "chunk_gen"
-harness = false
-
-[[bench]]
-name = "chunk_gen_concurrent"
-harness = false
-
-[[bench]]
-name = "jigsaw"
-harness = false
-
-[[bench]]
-name = "noise_router"
-harness = false
-
-[[bench]]
-name = "template_pool"
-harness = false
-
 
 [lints]
 workspace = true

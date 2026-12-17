@@ -1,5 +1,3 @@
-use crate::ProtoChunk;
-
 use super::section_coords;
 
 pub trait HeightLimitView {
@@ -46,15 +44,5 @@ pub trait HeightLimitView {
 
     fn section_index_to_coord(&self, index: usize) -> i32 {
         index as i32 + self.bottom_section_coord() as i32
-    }
-}
-
-impl HeightLimitView for ProtoChunk {
-    fn height(&self) -> u16 {
-        self.height()
-    }
-
-    fn bottom_y(&self) -> i8 {
-        self.bottom_y()
     }
 }

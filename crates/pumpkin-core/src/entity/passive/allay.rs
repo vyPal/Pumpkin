@@ -1,6 +1,7 @@
+use portable_atomic::AtomicI64;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 
 use crossbeam::atomic::AtomicCell;

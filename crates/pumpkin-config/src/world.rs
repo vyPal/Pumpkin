@@ -28,7 +28,10 @@ pub struct LevelConfig {
     #[serde(default)]
     #[toml(default = Self::default().chunk_io_threads)]
     pub chunk_io_threads: usize,
-    // TODO: More options
+    /// Pin the 3x3 S31 terrain window at the origin and use a 48-block border.
+    #[serde(default)]
+    #[toml(default = Self::default().fixed_window)]
+    pub fixed_window: bool,
 }
 
 /// Safety margins for ticking entities in parallel islands. Lower values tick more entities in
@@ -95,6 +98,7 @@ impl Default for LevelConfig {
             autosave_ticks: default_autosave_ticks(),
             entity_islands: EntityIslandsConfig::default(),
             chunk_io_threads: 0,
+            fixed_window: false,
         }
     }
 }

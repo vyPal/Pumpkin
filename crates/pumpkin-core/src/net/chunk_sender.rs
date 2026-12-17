@@ -24,13 +24,45 @@ use crate::net::ClientPlatform;
 use crate::net::java::Enqueued;
 
 const MIN_CHUNKS_PER_TICK: f32 = 0.01;
-const MAX_CHUNKS_PER_TICK: f32 = 64.0;
-const INITIAL_CHUNKS_PER_TICK: f32 = 9.0;
-const MAX_CONCURRENT_BATCHES: u16 = 10;
+const MAX_CHUNKS_PER_TICK: f32 = 2.0;
+const INITIAL_CHUNKS_PER_TICK: f32 = 2.0;
+const MAX_CONCURRENT_BATCHES: u16 = 2;
 /// Encode attempts per chunk before a Bedrock dispatch is given up on.
 const MAX_ENCODE_ATTEMPTS: u8 = 3;
 /// Ticks a chunk cancelled by `ChunkSend` waits before it is offered again.
 const CANCELLED_RETRY_TICKS: u64 = 20;
+
+fn empty_marker() -> &'static SyncChunk {
+    static EMPTY: std::sync::OnceLock<SyncChunk> = std::sync::OnceLock::new();
+    EMPTY.get_or_init(|| ChunkData::empty_sync(0, 0))
+}
+
+fn empty_payload(pos: Vector2<i32>) -> Option<Bytes> {
+    use pumpkin_world::chunk::palette::SectionBiomePalette;
+    // The 26.4 Java encoder writes two big-endian i32 coordinates first.
+    // Share everything after them, including the empty sections and light masks.
+    static TAIL: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
+    let tail = TAIL
+        .get_or_init(|| {
+            let chunk = empty_marker();
+            let biomes: Vec<_> = (0..chunk.section.count)
+                .map(|_| SectionBiomePalette::Homogeneous(0))
+                .collect();
+            let mut buf = Vec::new();
+            CChunkData::new(chunk, &biomes, true)
+                .write_packet_data(&mut buf, &CURRENT_MC_VERSION)
+                .ok()?;
+            Some(buf.get(8..)?.to_vec())
+        })
+        .as_ref()?;
+    let mut buf = Vec::with_capacity(tail.len() + 13);
+    buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+        .ok()?;
+    buf.extend_from_slice(&pos.x.to_be_bytes());
+    buf.extend_from_slice(&pos.y.to_be_bytes());
+    buf.extend_from_slice(tail);
+    Some(Bytes::from(buf))
+}
 
 pub struct PreparedChunk {
     pub position: Vector2<i32>,
@@ -414,60 +446,29 @@ impl ChunkSender {
         let quota_limit = self.send_quota.floor() as usize;
         let mut ready = Vec::with_capacity(quota_limit);
 
-        // If pending_chunks is small, sorting it directly avoids scanning offsets.
-        if self.pending_chunks.len() <= 16 {
-            let mut sorted: Vec<Vector2<i32>> = self.pending_chunks.iter().copied().collect();
-            sorted.sort_unstable_by_key(|pos| {
-                let dx = (pos.x - center.x).unsigned_abs() as u64;
-                let dz = (pos.y - center.y).unsigned_abs() as u64;
-                dx * dx + dz * dz
+        // A single distance-2 view has at most 49 positions. Visit them in
+        // center-first order without cloning or sorting the pending set.
+        for &(dx, dz) in Cylindrical::get_offsets(view_distance.get()) {
+            if ready.len() >= quota_limit.min(2) {
+                break;
+            }
+            let pos = Vector2::new(center.x + i32::from(dx), center.y + i32::from(dz));
+            if !self.pending_chunks.contains(&pos) {
+                continue;
+            }
+            let chunk = if !level.terrain_allowed(pos) {
+                // A shared read-only marker used only by the packet encoder.
+                // Never insert it into the world or cover a missing live chunk.
+                empty_marker().clone()
+            } else if let Some(chunk) = level.loaded_chunks.get(&pos) {
+                chunk.value().clone()
+            } else {
+                continue;
+            };
+            ready.push(PreparedChunk {
+                position: pos,
+                chunk,
             });
-
-            for pos in sorted {
-                if ready.len() >= quota_limit {
-                    break;
-                }
-
-                if let Some(chunk) = level.loaded_chunks.get(&pos) {
-                    ready.push(PreparedChunk {
-                        position: pos,
-                        chunk: chunk.value().clone(),
-                    });
-                }
-            }
-        } else {
-            // Re-use precompiled cylindrical chunk view LUT which is already sorted center-outward.
-            let offsets = Cylindrical::get_offsets(view_distance.get());
-            for &(dx, dy) in offsets {
-                if ready.len() >= quota_limit {
-                    break;
-                }
-
-                let pos = Vector2::new(center.x + i32::from(dx), center.y + i32::from(dy));
-                if self.pending_chunks.contains(&pos)
-                    && let Some(chunk) = level.loaded_chunks.get(&pos)
-                {
-                    ready.push(PreparedChunk {
-                        position: pos,
-                        chunk: chunk.value().clone(),
-                    });
-                }
-            }
-
-            // Fallback for any pending chunks outside the precomputed table
-            if ready.is_empty() {
-                for &pos in &self.pending_chunks {
-                    if ready.len() >= quota_limit {
-                        break;
-                    }
-                    if let Some(chunk) = level.loaded_chunks.get(&pos) {
-                        ready.push(PreparedChunk {
-                            position: pos,
-                            chunk: chunk.value().clone(),
-                        });
-                    }
-                }
-            }
         }
 
         ready
@@ -505,7 +506,7 @@ impl ChunkSender {
             chunks: candidates,
             loaded_chunks: level.loaded_chunks.clone(),
             biome_zoom_seed: level.biome_zoom_seed(),
-            has_skylight: level.world_gen.load().dimension().has_skylight,
+            has_skylight: level.dimension.has_skylight,
             epoch_snapshot: epoch,
             target_version: version,
         })
@@ -569,47 +570,38 @@ impl ChunkSender {
     #[must_use]
     pub fn encode_batch_shared(
         batch: &PreparedBatch,
-        cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
+        _cache: &dashmap::DashMap<Vector2<i32>, EncodedChunk>,
     ) -> Vec<EncodedChunk> {
+        // At one player, retaining every raw packet costs more than re-encoding
+        // an occasional re-entry. Keep only the bounded batch being queued.
         batch
             .chunks
-            .par_iter()
+            .iter()
             .filter_map(|candidate| {
                 let pos = candidate.position;
-                if let Some(cached) = cache.get(&pos)
-                    && cached.is_fresh_for(candidate)
-                {
-                    return Some(cached.value().clone());
-                }
-
                 let chunk = &candidate.chunk;
-                let mut chunk_buf = Vec::with_capacity(32 * 1024);
-                if chunk_buf
-                    .write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
-                    .is_err()
-                {
-                    return None;
-                }
-                let biomes = CachedChunkBiomeResolver::new(
-                    chunk,
-                    &batch.loaded_chunks,
-                    batch.biome_zoom_seed,
-                )
-                .fill_sections();
-                if CChunkData::new(chunk, &biomes, batch.has_skylight)
-                    .write_packet_data(&mut chunk_buf, &CURRENT_MC_VERSION)
-                    .is_err()
-                {
-                    return None;
-                }
-
-                let encoded = EncodedChunk {
-                    position: pos,
-                    payload: Bytes::from(chunk_buf),
-                    chunk_ref: Arc::downgrade(chunk),
+                let payload = if Arc::ptr_eq(chunk, empty_marker()) {
+                    empty_payload(pos)?
+                } else {
+                    let mut buf = Vec::with_capacity(64 * 1024);
+                    buf.write_var_int(&VarInt(CChunkData::to_id(CURRENT_MC_VERSION)))
+                        .ok()?;
+                    let biomes = CachedChunkBiomeResolver::new(
+                        chunk,
+                        &batch.loaded_chunks,
+                        batch.biome_zoom_seed,
+                    )
+                    .fill_sections();
+                    CChunkData::new(chunk, &biomes, batch.has_skylight)
+                        .write_packet_data(&mut buf, &CURRENT_MC_VERSION)
+                        .ok()?;
+                    Bytes::from(buf)
                 };
-                cache.insert(pos, encoded.clone());
-                Some(encoded)
+                Some(EncodedChunk {
+                    position: pos,
+                    payload,
+                    chunk_ref: Arc::downgrade(chunk),
+                })
             })
             .collect()
     }

@@ -21,4 +21,3 @@ pub mod operation;
 pub mod resource_key;
 pub mod score_holder;
 pub mod team;
-pub mod template;

@@ -1,7 +1,8 @@
 use arc_swap::ArcSwap;
+use portable_atomic::AtomicU64;
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64},
+    atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32},
 };
 use tokio::sync::broadcast;
 use tracing::warn;

@@ -1,5 +1,5 @@
 use pumpkin_data::configured_feature::ConfiguredFeature as FeatureKey;
-use pumpkin_data::placed_feature::PlacedFeature;
+
 use pumpkin_data::{Block, BlockId};
 use pumpkin_util::random::{RandomGenerator, xoroshiro128::Xoroshiro};
 use pumpkin_world::generation::feature::configured_features::CONFIGURED_FEATURES;
@@ -23,18 +23,10 @@ impl BlockBehaviour for BonemealableFeaturePlacerBlock {
     }
 
     fn perform_bonemeal(&self, args: BonemealArgs<'_>) {
-        // Only biome filters read the placed feature name, and these patches have none,
-        // so the placed feature closest to each patch stands in for it.
-        let (key, placed) = if args.block == &Block::PALE_MOSS_BLOCK {
-            (
-                FeatureKey::PaleMossPatchBonemeal,
-                PlacedFeature::PaleMossPatch,
-            )
+        let key = if args.block == &Block::PALE_MOSS_BLOCK {
+            FeatureKey::PaleMossPatchBonemeal
         } else {
-            (
-                FeatureKey::MossPatchBonemeal,
-                PlacedFeature::LushCavesVegetation,
-            )
+            FeatureKey::MossPatchBonemeal
         };
         let Some(feature) = CONFIGURED_FEATURES.get(&key) else {
             return;
@@ -47,15 +39,7 @@ impl BlockBehaviour for BonemealableFeaturePlacerBlock {
         let mut cache = WorldGenerationCache::new(args.world.clone(), &origin);
         let mut random = RandomGenerator::Xoroshiro(Xoroshiro::from_seed(rand::random()));
         let (min_y, height) = (cache.bottom_y(), cache.height());
-        feature.generate(
-            &mut cache,
-            &**portal,
-            min_y,
-            height,
-            placed,
-            &mut random,
-            origin,
-        );
+        feature.generate(&mut cache, &**portal, min_y, height, &mut random, origin);
         cache.apply();
     }
 }

@@ -8,6 +8,7 @@ use crate::plugin::api::events::inventory::hopper_inventory_search::HopperInvent
 use crate::plugin::api::events::inventory::inventory_move_item::InventoryMoveItemEvent;
 use crate::plugin::api::events::inventory::inventory_pickup_item::InventoryPickupItemEvent;
 use crate::world::World;
+use portable_atomic::AtomicI64;
 use pumpkin_data::block_properties::{
     BlockProperties, ChestLikeProperties, FacingHopper, HopperLikeProperties,
 };
@@ -26,7 +27,7 @@ use std::any::Any;
 use std::array::from_fn;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64};
+use std::sync::atomic::{AtomicBool, AtomicI32};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 /// Vanilla `Hopper.SUCK_AABB`: from the hopper's bowl up to the top of the block above.

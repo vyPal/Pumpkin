@@ -1,14 +1,14 @@
-pub mod nethernet;
 pub mod play;
 pub(crate) mod recipe;
 use crossbeam::atomic::AtomicCell;
+use portable_atomic::AtomicU64;
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
-    io::{Cursor, Error, Write},
+    collections::{HashMap, VecDeque},
+    io::{Error, Write},
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     },
     time::Instant,
 };
@@ -20,7 +20,7 @@ use pumpkin_config::networking::compression::CompressionInfo;
 use pumpkin_protocol::{
     BClientPacket, PacketDecodeError, RawPacket,
     bedrock::{
-        BEDROCK_GAME_PACKET, SubClient,
+        SubClient,
         client::{
             client_cache_miss_response::{CClientCacheMissResponse, MissingBlobData},
             disconnect::CDisconnect,
@@ -38,29 +38,22 @@ use pumpkin_protocol::{
             cursor_item_drag::SCursorItemDrag, disconnect::SDisconnect, emote::SEmote,
             emote_list::SEmoteList, interact::SInteract,
             inventory_transaction::SInventoryTransaction, item_stack_request::SItemStackRequest,
-            loading_screen::SLoadingScreen, login::SLogin, matchmaking_cancel::SMatchmakingCancel,
+            loading_screen::SLoadingScreen, matchmaking_cancel::SMatchmakingCancel,
             mob_equipment::SMobEquipment, modal_form_response::SModalFormResponse,
             packet_violation_warning::SPacketViolationWarning, player_action::SPlayerAction,
             player_auth_input::SPlayerAuthInput, player_hotbar::SPlayerHotbar,
             register_audio_content::SRegisterAudioContent, request_ability::SRequestAbility,
-            request_chunk_radius::SRequestChunkRadius,
-            request_network_settings::SRequestNetworkSettings,
-            resource_pack_chunk_request::SResourcePackChunkRequest,
-            resource_pack_client_response::SResourcePackClientResponse, respawn::SRespawn,
+            request_chunk_radius::SRequestChunkRadius, respawn::SRespawn,
             set_local_player_as_initialized::SSetLocalPlayerAsInitialized,
             set_player_inventory_options::SSetPlayerInventoryOptions,
-            stonecutter_set_recipe::SStonecutterSetRecipe, sub_client_login::SSubClientLogin,
-            text::SText,
+            stonecutter_set_recipe::SStonecutterSetRecipe, text::SText,
         },
     },
     packet::Packet,
     serial::{PacketRead, PacketReadSlice, PacketWrite},
 };
 use tokio::{
-    sync::mpsc::{
-        Receiver, Sender, UnboundedReceiver, UnboundedSender,
-        error::{TryRecvError, TrySendError},
-    },
+    sync::mpsc::{Receiver, UnboundedSender},
     sync::{Mutex, RwLock, oneshot},
     task::JoinHandle,
 };
@@ -69,23 +62,18 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 pub mod blob_cache;
 pub mod level_chunk;
-pub mod login;
 pub mod versions;
 use self::level_chunk::CLevelChunk;
-use self::nethernet::NetherNetSession;
 use crate::{
     entity::player::Player,
     net::{
-        ClientPlatform, DisconnectReason, MAX_PENDING_BYTES, PacketHandlerResult,
-        PacketRateLimiter,
+        DisconnectReason, MAX_PENDING_BYTES, PacketRateLimiter,
         chunk_sender::{ChunkSendOutcome, DeliveryFailure},
         decrement_pending_bytes,
     },
     plugin::{
         api::events::world::chunk_send::ChunkSend,
-        server::packet::{
-            BedrockConnectionPacketReceivedEvent, BedrockConnectionPacketSentEvent, PacketSentEvent,
-        },
+        server::packet::{BedrockConnectionPacketSentEvent, PacketSentEvent},
     },
     server::Server,
 };
@@ -165,15 +153,10 @@ pub struct BedrockClient {
     pub id: u64,
     /// Sub-client slot (`Main` for the primary player, `SubClient0..=2` for split-screen players).
     pub sub_client_id: SubClient,
-    /// Primary client that owns the underlying `NetherNetSession` when this is a sub-client.
+    /// Primary client for split-screen packets.
     parent: Option<std::sync::Weak<Self>>,
     /// Active split-screen sub-clients multiplexed over this connection (main client only).
     sub_clients: std::sync::Mutex<HashMap<SubClient, Arc<Self>>>,
-    /// Sub-client UUIDs currently mid-teardown until their final save completes (main client only).
-    saving_sub_clients: std::sync::Mutex<HashSet<uuid::Uuid>>,
-    /// Serializes sub-client admission (`can_complete_login` + `add_player`) on this connection.
-    sub_client_login_lock: Mutex<()>,
-    session: Arc<NetherNetSession>,
     /// The client's IP address.
     pub address: SocketAddr,
     pub player: ArcSwap<Option<Arc<Player>>>,
@@ -188,8 +171,6 @@ pub struct BedrockClient {
     tasks: TaskTracker,
     rt_handle: tokio::runtime::Handle,
     outgoing_packet_queue_send: UnboundedSender<OutgoingPacket>,
-    /// FIFO queue of serialized packets for the network
-    outgoing_packet_queue_recv: Mutex<Option<UnboundedReceiver<OutgoingPacket>>>,
 
     /// Tracks total buffered payload bytes in the outgoing queues.
     pub pending_bytes: Arc<AtomicUsize>,
@@ -227,133 +208,16 @@ pub struct BedrockClient {
     pub streaming_packs: std::sync::Mutex<HashMap<String, BedrockStreamingPack>>,
     /// An notifier that is triggered when this client is closed.
     close_token: CancellationToken,
-    last_seen: Arc<AtomicCell<std::time::Instant>>,
-    incoming_game_packet_send: Sender<RawPacket>,
     incoming_game_packet_recv: Mutex<Option<Receiver<RawPacket>>>,
     /// Packet rate limiter for incoming client packets.
     pub packet_limiter: PacketRateLimiter,
 }
 
 impl BedrockClient {
-    #[must_use]
-    pub fn new(
-        id: u64,
-        session: Arc<NetherNetSession>,
-        address: SocketAddr,
-        be_clients: Arc<Mutex<HashMap<SocketAddr, Arc<Self>>>>,
-        packet_limiter: PacketRateLimiter,
-        server: std::sync::Weak<Server>,
-    ) -> Self {
-        let (send, recv) = tokio::sync::mpsc::unbounded_channel();
-        let (incoming_send, incoming_recv) = tokio::sync::mpsc::channel(4096);
-        let rt_handle = tokio::runtime::Handle::current();
-        Self {
-            id,
-            sub_client_id: SubClient::Main,
-            parent: None,
-            sub_clients: std::sync::Mutex::new(HashMap::new()),
-            saving_sub_clients: std::sync::Mutex::new(HashSet::new()),
-            sub_client_login_lock: Mutex::new(()),
-            session,
-            player: ArcSwap::new(Arc::new(None)),
-            address,
-            protocol_version: AtomicU32::new(0),
-            version: AtomicCell::new(BedrockMinecraftVersion::Unknown),
-            client_data: ArcSwap::new(Arc::new(None)),
-            server,
-            be_clients,
-            network_writer: Arc::new(RwLock::new(BedrockBatchEncoder::new())),
-            network_reader: Mutex::new(BedrockBatchDecoder::new()),
-            tasks: TaskTracker::new(),
-            rt_handle,
-            outgoing_packet_queue_send: send,
-            outgoing_packet_queue_recv: Mutex::new(Some(recv)),
-            pending_bytes: Arc::new(AtomicUsize::new(0)),
-            next_form_id: AtomicU32::new(0),
-            inventory_opened: AtomicBool::new(false),
-            input_tick: AtomicU64::new(0),
-            client_delta: AtomicCell::new(pumpkin_util::math::vector3::Vector3::default()),
-            own_motion_age: AtomicCell::new(i64::MIN),
-            own_motion_tick: AtomicU64::new(0),
-            push_residual: std::sync::Mutex::default(),
-            pending_latencies: std::sync::Mutex::new(VecDeque::new()),
-            next_latency_id: AtomicU64::new(1),
-            last_latency_send: AtomicCell::new(Instant::now()),
-            teleport_unconfirmed_inputs: AtomicU32::new(0),
-            teleport_sent_pos: AtomicCell::new(pumpkin_util::math::vector3::Vector3::default()),
-            last_food_rejection_tick: AtomicCell::new(None),
-            client_cache_supported: AtomicBool::new(false),
-            blob_cache: std::sync::Mutex::new(blob_cache::BlobCache::new()),
-            streaming_packs: std::sync::Mutex::new(HashMap::new()),
-            close_token: CancellationToken::new(),
-            last_seen: Arc::new(AtomicCell::new(std::time::Instant::now())),
-            incoming_game_packet_send: incoming_send,
-            incoming_game_packet_recv: Mutex::new(Some(incoming_recv)),
-            packet_limiter,
-        }
-    }
-
     /// Returns `true` if this client represents a split-screen sub-client (`SubClient0..=2`).
     #[must_use]
     pub const fn is_sub_client(&self) -> bool {
         self.sub_client_id.is_sub_client()
-    }
-
-    fn new_sub_client(
-        self: &Arc<Self>,
-        sub_client_id: SubClient,
-        server: &Arc<Server>,
-    ) -> Arc<Self> {
-        static NEXT_SUB_CLIENT_ID: AtomicU64 = AtomicU64::new(1 << 62);
-        let id = NEXT_SUB_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
-        let (incoming_send, incoming_recv) = tokio::sync::mpsc::channel(4096);
-        let packet_limiter = PacketRateLimiter::from_config(
-            &server.advanced_config.networking.bedrock.packet_limiter,
-        );
-        Arc::new(Self {
-            id,
-            sub_client_id,
-            parent: Some(Arc::downgrade(self)),
-            sub_clients: std::sync::Mutex::new(HashMap::new()),
-            saving_sub_clients: std::sync::Mutex::new(HashSet::new()),
-            sub_client_login_lock: Mutex::new(()),
-            session: self.session.clone(),
-            player: ArcSwap::new(Arc::new(None)),
-            address: self.address,
-            protocol_version: AtomicU32::new(self.protocol_version.load(Ordering::Relaxed)),
-            version: AtomicCell::new(self.version.load()),
-            client_data: ArcSwap::new(Arc::new(None)),
-            server: self.server.clone(),
-            be_clients: self.be_clients.clone(),
-            network_writer: self.network_writer.clone(),
-            network_reader: Mutex::new(BedrockBatchDecoder::new()),
-            tasks: TaskTracker::new(),
-            rt_handle: self.rt_handle.clone(),
-            outgoing_packet_queue_send: self.outgoing_packet_queue_send.clone(),
-            outgoing_packet_queue_recv: Mutex::new(None),
-            pending_bytes: self.pending_bytes.clone(),
-            next_form_id: AtomicU32::new(0),
-            inventory_opened: AtomicBool::new(false),
-            input_tick: AtomicU64::new(0),
-            client_delta: AtomicCell::new(pumpkin_util::math::vector3::Vector3::default()),
-            own_motion_age: AtomicCell::new(i64::MIN),
-            own_motion_tick: AtomicU64::new(0),
-            push_residual: std::sync::Mutex::default(),
-            pending_latencies: std::sync::Mutex::new(VecDeque::new()),
-            next_latency_id: AtomicU64::new(1),
-            last_latency_send: AtomicCell::new(Instant::now()),
-            teleport_unconfirmed_inputs: AtomicU32::new(0),
-            teleport_sent_pos: AtomicCell::new(pumpkin_util::math::vector3::Vector3::default()),
-            last_food_rejection_tick: AtomicCell::new(None),
-            client_cache_supported: AtomicBool::new(false),
-            blob_cache: std::sync::Mutex::new(blob_cache::BlobCache::new()),
-            streaming_packs: std::sync::Mutex::new(HashMap::new()),
-            close_token: CancellationToken::new(),
-            last_seen: self.last_seen.clone(),
-            incoming_game_packet_send: incoming_send,
-            incoming_game_packet_recv: Mutex::new(Some(incoming_recv)),
-            packet_limiter,
-        })
     }
 
     pub async fn get_packet(&self) -> Option<RawPacket> {
@@ -363,149 +227,6 @@ impl BedrockClient {
             () = self.await_close_interrupt() => None,
             packet = recv.recv() => packet,
         }
-    }
-
-    pub fn start_outgoing_packet_task(self: &Arc<Self>) {
-        const MAX_BATCH_SIZE: usize = 64;
-
-        let client = self.clone();
-        self.spawn_task(async move {
-            let Some(mut packet_receiver) = client.outgoing_packet_queue_recv.lock().await.take()
-            else {
-                return;
-            };
-            let mut interval = tokio::time::interval(std::time::Duration::from_millis(100));
-
-            loop {
-                let recv_result = tokio::select! {
-                    biased;
-                    res = packet_receiver.recv() => res,
-                    _ = interval.tick() => {
-                        if !client.tick_connection().await {
-                            break;
-                        }
-                        continue;
-                    }
-                    () = client.close_token.cancelled() => {
-                        packet_receiver.try_recv().ok()
-                    }
-                };
-
-                let Some(packet) = recv_result else {
-                    break;
-                };
-
-                let mut packet_batch = Vec::with_capacity(MAX_BATCH_SIZE);
-                packet_batch.push(packet);
-
-                while packet_batch.len() < MAX_BATCH_SIZE {
-                    match packet_receiver.try_recv() {
-                        Ok(packet) => packet_batch.push(packet),
-                        Err(TryRecvError::Disconnected | TryRecvError::Empty) => break,
-                    }
-                }
-
-                let mut wire_buf = Vec::new();
-                for packet in packet_batch {
-                    let packet_len = packet.data.len();
-                    let Some((packet_id, payload)) = split_raw_packet(&packet.data) else {
-                        warn!(
-                            "Dropping malformed outgoing Bedrock packet for {}",
-                            client.address
-                        );
-                        decrement_pending_bytes(&client.pending_bytes, packet_len);
-                        if let Some(completion) = packet.completion {
-                            let _ = completion.send(());
-                        }
-                        continue;
-                    };
-                    if client.should_skip_stale_sub_client_packet(&packet, packet_id) {
-                        decrement_pending_bytes(&client.pending_bytes, packet_len);
-                        if let Some(completion) = packet.completion {
-                            let _ = completion.send(());
-                        }
-                        continue;
-                    }
-                    wire_buf.clear();
-                    let encode_res = client.network_writer.read().await.write_game_packet(
-                        packet_id,
-                        SubClient::Main,
-                        packet.target_sub_client,
-                        &payload,
-                        &mut wire_buf,
-                    );
-                    if let Err(error) = encode_res {
-                        error!(
-                            "Failed to encode Bedrock packet {packet_id} for {}: {error}",
-                            client.address
-                        );
-                        decrement_pending_bytes(&client.pending_bytes, packet_len);
-                        continue;
-                    }
-                    let Some(data) = wire_buf.strip_prefix(&[BEDROCK_GAME_PACKET]) else {
-                        decrement_pending_bytes(&client.pending_bytes, packet_len);
-                        continue;
-                    };
-                    if let Err(error) = client.session.send(Bytes::copy_from_slice(data)).await {
-                        warn!(
-                            "Failed to send NetherNet packet to {}: {error}",
-                            client.address
-                        );
-                        decrement_pending_bytes(&client.pending_bytes, packet_len);
-                        client.close().await;
-                        return;
-                    }
-
-                    decrement_pending_bytes(&client.pending_bytes, packet_len);
-
-                    if let Some(completion) = packet.completion {
-                        let _ = completion.send(());
-                    }
-                }
-            }
-        });
-    }
-
-    fn should_skip_stale_sub_client_packet(&self, packet: &OutgoingPacket, packet_id: u16) -> bool {
-        if !packet.target_sub_client.is_sub_client() {
-            return false;
-        }
-        let subs = self
-            .sub_clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        subs.get(&packet.target_sub_client).map_or_else(
-            || i32::from(packet_id) != CDisconnect::PACKET_ID && packet.sender_client_id != self.id,
-            |active| active.id != packet.sender_client_id,
-        )
-    }
-
-    async fn tick_connection(&self) -> bool {
-        if self.last_seen.load().elapsed() > std::time::Duration::from_secs(10) {
-            debug!("Bedrock client {} timed out", self.address);
-            self.close().await;
-            return false;
-        }
-        true
-    }
-
-    pub async fn process_nethernet_packet(self: &Arc<Self>, server: &Arc<Server>, packet: Bytes) {
-        self.last_seen.store(std::time::Instant::now());
-        let mut batch = Vec::with_capacity(packet.len() + 1);
-        batch.push(BEDROCK_GAME_PACKET);
-        batch.extend_from_slice(&packet);
-        if let Err(error) = self.process_batch(server, batch).await {
-            error!(
-                "Failed to handle NetherNet payload for {}: {error}",
-                self.address
-            );
-            self.kick(DisconnectReason::BadPacket, error.to_string())
-                .await;
-        }
-    }
-
-    pub fn nethernet_public_key(&self) -> Option<&pumpkin_auth::p384::PublicKey> {
-        self.session.client_public_key()
     }
 
     pub async fn set_compression(&self, compression: CompressionInfo) {
@@ -557,10 +278,6 @@ impl BedrockClient {
         warn!("Closing connection for {}: {message}", self.address);
         self.send_packet(&CDisconnect::new(reason as i32, message))
             .await;
-        let _ = self
-            .session
-            .flush_reliable(std::time::Duration::from_secs(1))
-            .await;
         self.close().await;
     }
 
@@ -581,10 +298,6 @@ impl BedrockClient {
                 filtered_message,
             })
             .await;
-            let _ = self
-                .session
-                .flush_reliable(std::time::Duration::from_secs(1))
-                .await;
         }
         self.close().await;
     }
@@ -1084,18 +797,6 @@ impl BedrockClient {
         self.send_and_wait_translated(translated).await;
     }
 
-    fn is_registered_in_parent(&self) -> bool {
-        let Some(parent) = self.parent.as_ref().and_then(std::sync::Weak::upgrade) else {
-            return false;
-        };
-        let subs = parent
-            .sub_clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        subs.get(&self.sub_client_id)
-            .is_some_and(|entry| entry.id == self.id)
-    }
-
     fn detach_from_parent(&self) {
         if let Some(parent) = self.parent.as_ref().and_then(std::sync::Weak::upgrade) {
             let mut subs = parent
@@ -1109,17 +810,6 @@ impl BedrockClient {
                 subs.remove(&self.sub_client_id);
             }
         }
-    }
-
-    pub(super) fn is_sub_client_saving(&self, uuid: uuid::Uuid) -> bool {
-        let Some(parent) = self.parent.as_ref().and_then(std::sync::Weak::upgrade) else {
-            return false;
-        };
-        parent
-            .saving_sub_clients
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains(&uuid)
     }
 
     pub async fn close(&self) {
@@ -1145,7 +835,6 @@ impl BedrockClient {
         if already_cancelled {
             return;
         }
-        self.session.close().await;
         self.be_clients.lock().await.remove(&self.address);
     }
 
@@ -1155,433 +844,11 @@ impl BedrockClient {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.close_token.is_cancelled() || self.session.is_closed()
+        self.close_token.is_cancelled()
     }
 
     pub fn enqueue_spawn_packet(&self, entity: &dyn crate::entity::EntityBase) {
         entity.send_bedrock_spawn_packet(self);
-    }
-
-    async fn process_batch(
-        self: &Arc<Self>,
-        server: &Arc<Server>,
-        payload: Vec<u8>,
-    ) -> Result<(), Error> {
-        let decompressed_payload = self
-            .get_packet_payload(payload)
-            .await
-            .ok_or_else(|| Error::other("Failed to decompress game packet batch"))?;
-        let mut cursor = Cursor::new(decompressed_payload);
-
-        while (cursor.position() as usize) < cursor.get_ref().len() {
-            let game_packet = self
-                .network_reader
-                .lock()
-                .await
-                .get_game_packet_with_subclient(&mut cursor)
-                .map_err(|e| Error::other(e.to_string()))?;
-
-            // Apply the connection-wide rate limit before slot dispatch so SubClientLogin
-            // floods and inactive-slot packets cannot bypass the limiter.
-            if !self.packet_limiter.check_packet() {
-                warn!(
-                    "Bedrock client {} exceeded packet rate limit (rate: {}/s)",
-                    self.address,
-                    self.packet_limiter.max_rate()
-                );
-                self.kick(
-                    DisconnectReason::Kicked,
-                    server
-                        .advanced_config
-                        .networking
-                        .bedrock
-                        .packet_limiter
-                        .kick_message
-                        .clone(),
-                )
-                .await;
-                return Err(Error::other("Packet rate limit exceeded"));
-            }
-
-            if game_packet.sender_sub_client == SubClient::Main {
-                if game_packet.packet.id == SDisconnect::PACKET_ID {
-                    self.close().await;
-                    return Ok(());
-                }
-
-                self.handle_game_packet(game_packet.packet).await?;
-                continue;
-            }
-
-            self.route_sub_client_packet(server, game_packet.sender_sub_client, game_packet.packet)
-                .await;
-        }
-
-        Ok(())
-    }
-
-    async fn route_sub_client_packet(
-        self: &Arc<Self>,
-        server: &Arc<Server>,
-        sub_client_id: SubClient,
-        packet: RawPacket,
-    ) {
-        if packet.id == SSubClientLogin::PACKET_ID {
-            self.handle_incoming_sub_client_login(server, sub_client_id, packet);
-            return;
-        }
-
-        let sub_client = {
-            let subs = self
-                .sub_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            subs.get(&sub_client_id).cloned()
-        };
-        let Some(sub_client) = sub_client else {
-            debug!(
-                "Ignoring Bedrock game packet {} for inactive sub-client {:?} from {}",
-                packet.id, sub_client_id, self.address
-            );
-            return;
-        };
-
-        if !sub_client.packet_limiter.check_packet() {
-            warn!(
-                "Bedrock sub-client {:?} on {} exceeded packet rate limit (rate: {}/s)",
-                sub_client_id,
-                self.address,
-                sub_client.packet_limiter.max_rate()
-            );
-            sub_client
-                .kick(
-                    DisconnectReason::Kicked,
-                    server
-                        .advanced_config
-                        .networking
-                        .bedrock
-                        .packet_limiter
-                        .kick_message
-                        .clone(),
-                )
-                .await;
-            return;
-        }
-
-        if packet.id == SDisconnect::PACKET_ID {
-            sub_client.close().await;
-            return;
-        }
-
-        match sub_client.incoming_game_packet_send.try_send(packet) {
-            Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                warn!(
-                    "Bedrock sub-client {:?} on {} overflowed incoming packet queue",
-                    sub_client_id, self.address
-                );
-                sub_client
-                    .kick(
-                        DisconnectReason::Kicked,
-                        "Incoming packet queue overflow".into(),
-                    )
-                    .await;
-            }
-            Err(TrySendError::Closed(_)) => {
-                debug!(
-                    "Sub-client {:?} incoming packet channel closed for {}",
-                    sub_client_id, self.address
-                );
-            }
-        }
-    }
-
-    fn send_sub_client_rejection(
-        &self,
-        sub_client_id: SubClient,
-        reason: DisconnectReason,
-        message: String,
-    ) {
-        let packet = CDisconnect::new(reason as i32, message);
-        if let Ok(data) = self.serialize_packet(&packet) {
-            let packet_len = data.len();
-            if let Some(reserved) = self.reserve_bytes(packet_len) {
-                let _ = self.queue_outgoing(
-                    OutgoingPacket::normal(data, sub_client_id, self.id),
-                    reserved,
-                );
-            }
-        }
-    }
-
-    fn handle_incoming_sub_client_login(
-        self: &Arc<Self>,
-        server: &Arc<Server>,
-        sub_client_id: SubClient,
-        packet: RawPacket,
-    ) {
-        if self.player.load().is_none() {
-            warn!(
-                "Rejecting early SubClientLogin ({:?}) from {} before primary player joined",
-                sub_client_id, self.address
-            );
-            self.send_sub_client_rejection(
-                sub_client_id,
-                DisconnectReason::NotAllowed,
-                "Primary player must finish joining first.".into(),
-            );
-            return;
-        }
-
-        let sub_client = {
-            let mut subs = self
-                .sub_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if subs
-                .get(&sub_client_id)
-                .is_some_and(|existing| !existing.is_closed())
-            {
-                warn!(
-                    "Ignoring duplicate SubClientLogin for active slot {:?} from {}",
-                    sub_client_id, self.address
-                );
-                return;
-            }
-            let sub_client = self.new_sub_client(sub_client_id, server);
-            subs.insert(sub_client_id, sub_client.clone());
-            sub_client
-        };
-
-        let server = server.clone();
-        let spawned_sub_client = sub_client.clone();
-        let spawned = self.spawn_task(async move {
-            spawned_sub_client
-                .run_sub_client_session(server, packet)
-                .await;
-        });
-        if spawned.is_none() {
-            sub_client.close_token.cancel();
-            sub_client.detach_from_parent();
-        }
-    }
-
-    async fn run_sub_client_session(self: Arc<Self>, server: Arc<Server>, packet: RawPacket) {
-        let Some(packet) = self.translate_incoming_login(&server, packet).await else {
-            self.close().await;
-            self.await_tasks().await;
-            return;
-        };
-        if packet.id != SSubClientLogin::PACKET_ID {
-            debug!(
-                "Received unexpected translated game packet {} during sub-client login",
-                packet.id
-            );
-            self.close().await;
-            self.await_tasks().await;
-            return;
-        }
-        let login_packet = match SSubClientLogin::read(&mut Cursor::new(&packet.payload)) {
-            Ok(p) => p,
-            Err(err) => {
-                error!("Failed to read SSubClientLogin: {err}");
-                self.kick(DisconnectReason::BadPacket, err.to_string())
-                    .await;
-                self.await_tasks().await;
-                return;
-            }
-        };
-
-        // Serialize admission (`can_complete_login` + `add_player`) across sub-clients on the
-        // same connection so concurrent split-screen logins cannot race duplicate or cap checks.
-        let parent = self.parent.as_ref().and_then(std::sync::Weak::upgrade);
-        let admission_result = {
-            let _admission_guard = if let Some(parent) = parent.as_ref() {
-                let guard = tokio::select! {
-                    () = self.await_close_interrupt() => None,
-                    guard = parent.sub_client_login_lock.lock() => Some(guard),
-                };
-                if guard.is_none() {
-                    self.close().await;
-                    self.await_tasks().await;
-                    return;
-                }
-                guard
-            } else {
-                None
-            };
-
-            if self.is_closed() || !self.is_registered_in_parent() {
-                None
-            } else {
-                match self
-                    .try_handle_sub_client_login(login_packet, &server)
-                    .await
-                {
-                    Ok(PacketHandlerResult::Stop) => None,
-                    Ok(PacketHandlerResult::ReadyToPlay(profile, config)) => {
-                        if self.is_closed() || !self.is_registered_in_parent() {
-                            None
-                        } else {
-                            server.add_player(
-                                Arc::new(ClientPlatform::Bedrock(self.clone())),
-                                profile,
-                                Some(config),
-                            )
-                        }
-                    }
-                    Err(err) => {
-                        self.kick(DisconnectReason::Unknown, err.to_string()).await;
-                        None
-                    }
-                }
-            }
-        };
-
-        if let Some((player, world)) = admission_result {
-            if !self.is_closed() {
-                world
-                    .spawn_bedrock_player(&server.basic_config, player.clone(), &server)
-                    .await;
-                self.progress_player_packets(&player).await;
-            }
-            self.teardown_sub_client_player(parent.as_deref(), &server, &player)
-                .await;
-        } else {
-            self.close().await;
-            self.await_tasks().await;
-        }
-    }
-
-    async fn teardown_sub_client_player(
-        &self,
-        parent: Option<&Self>,
-        server: &Arc<Server>,
-        player: &Arc<Player>,
-    ) {
-        if let Some(parent) = parent {
-            parent
-                .saving_sub_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .insert(player.gameprofile.id);
-        }
-        self.close().await;
-        self.await_tasks().await;
-        player.remove().await;
-        server.remove_player(player);
-        if let Err(error) = server.player_data_storage.handle_player_leave(player) {
-            error!("Failed to save sub-client player data on disconnect: {error}");
-        }
-        if let Some(parent) = parent {
-            parent
-                .saving_sub_clients
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&player.gameprofile.id);
-        }
-    }
-
-    async fn handle_game_packet(&self, packet: RawPacket) -> Result<(), Error> {
-        if let Err(err) = self.incoming_game_packet_send.send(packet).await {
-            debug!("Failed to send game packet to session task: {err}");
-        }
-        Ok(())
-    }
-
-    async fn translate_incoming_login(
-        &self,
-        server: &Arc<Server>,
-        packet: RawPacket,
-    ) -> Option<RawPacket> {
-        if self.is_current_protocol()
-            || !server
-                .plugin_manager
-                .has_handlers::<BedrockConnectionPacketReceivedEvent>()
-        {
-            return Some(packet);
-        }
-        let mut event = BedrockConnectionPacketReceivedEvent::new(
-            self.id,
-            self.protocol_version.load(Ordering::Relaxed),
-            self.version.load(),
-            packet.id,
-            packet.payload,
-        );
-        event = server.plugin_manager.fire(server, event).await;
-        (!event.cancelled).then_some(RawPacket {
-            id: event.packet_id,
-            payload: event.payload,
-        })
-    }
-
-    pub async fn handle_login_sequence(
-        self: &Arc<Self>,
-        server: &Arc<Server>,
-    ) -> PacketHandlerResult {
-        while let Some(packet) = self.get_packet().await {
-            if packet.id == SRequestNetworkSettings::PACKET_ID {
-                let payload = &mut Cursor::new(&packet.payload);
-                let packet = match SRequestNetworkSettings::read(payload) {
-                    Ok(p) => p,
-                    Err(err) => {
-                        error!("Failed to read SRequestNetworkSettings: {err}");
-                        continue;
-                    }
-                };
-                if !self.handle_request_network_settings(packet, server).await {
-                    return PacketHandlerResult::Stop;
-                }
-                continue;
-            }
-
-            // Pre-1.19.30 clients send SLogin directly without SRequestNetworkSettings.
-            if self.protocol_version.load(Ordering::Relaxed) == 0
-                && packet.id == SLogin::PACKET_ID
-                && let Some(bytes) = packet.payload.get(..4)
-                && let Ok(bytes) = <[u8; 4]>::try_from(bytes)
-            {
-                let client_protocol = i32::from_be_bytes(bytes);
-                if !self
-                    .admit_legacy_login_protocol(client_protocol, server)
-                    .await
-                {
-                    return PacketHandlerResult::Stop;
-                }
-            }
-
-            let Some(packet) = self.translate_incoming_login(server, packet).await else {
-                continue;
-            };
-            let payload = &mut Cursor::new(&packet.payload);
-            match packet.id {
-                SLogin::PACKET_ID => {
-                    let packet = match SLogin::read(payload) {
-                        Ok(p) => p,
-                        Err(err) => {
-                            error!("Failed to read SLogin: {err}");
-                            self.kick(DisconnectReason::BadPacket, err.to_string())
-                                .await;
-                            return PacketHandlerResult::Stop;
-                        }
-                    };
-                    match self.handle_login(packet, server).await {
-                        Ok(result) => return result,
-                        Err(err) => {
-                            self.kick(DisconnectReason::Unknown, err.to_string()).await;
-                            return PacketHandlerResult::Stop;
-                        }
-                    }
-                }
-                _ => {
-                    debug!(
-                        "Received unexpected game packet {} during login sequence",
-                        packet.id
-                    );
-                }
-            }
-        }
-        PacketHandlerResult::Stop
     }
 
     pub async fn progress_player_packets(self: &Arc<Self>, player: &Arc<Player>) {
@@ -1608,26 +875,6 @@ impl BedrockClient {
             SClientCacheBlobStatus::PACKET_ID => {
                 let packet = SClientCacheBlobStatus::read(reader)?;
                 self.handle_client_cache_blob_status(packet);
-            }
-            SResourcePackClientResponse::PACKET_ID => {
-                let packet = SResourcePackClientResponse::read(reader)?;
-                let client = self.clone();
-                let server_c = server.clone();
-                server.spawn_task(async move {
-                    client
-                        .handle_resource_pack_response(packet, &server_c)
-                        .await;
-                });
-            }
-            SResourcePackChunkRequest::PACKET_ID => {
-                let packet = SResourcePackChunkRequest::read(reader)?;
-                let client = self.clone();
-                let server_c = server.clone();
-                server.spawn_task(async move {
-                    client
-                        .handle_resource_pack_chunk_request(packet, &server_c)
-                        .await;
-                });
             }
             SPlayerAuthInput::PACKET_ID => {
                 let packet = SPlayerAuthInput::read(reader)?;

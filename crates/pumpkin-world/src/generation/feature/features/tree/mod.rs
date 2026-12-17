@@ -390,8 +390,7 @@ impl TreeFeature {
             .foliage_placer
             .r#type
             .get_random_height(random, height as i32);
-        let trunk_height = height as i32 - foliage_height;
-        let foliage_radius = self.foliage_placer.get_random_radius(random, trunk_height);
+        let foliage_radius = self.foliage_placer.radius.get(random);
 
         let trunk_start = self
             .root_placer

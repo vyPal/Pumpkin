@@ -1,6 +1,7 @@
+use portable_atomic::AtomicI64;
 use std::any::Any;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicI32, AtomicI64, AtomicU8, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU8, AtomicU16, Ordering};
 
 use crate::crafting::recipe_provider::RecipeProvider;
 use crate::inventory::Inventory;

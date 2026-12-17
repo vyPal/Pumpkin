@@ -174,6 +174,9 @@ impl Player {
         trigger_type: &str,
         predicate_matcher: impl Fn(&CriterionConditions) -> bool,
     ) {
+        if cfg!(target_arch = "riscv32") {
+            return;
+        }
         let to_finish = {
             let Ok(mut adv) = self.advancements.try_lock() else {
                 return;
@@ -243,6 +246,9 @@ impl Player {
         reason = "dispatching all advancement triggers"
     )]
     pub fn trigger_advancement(&self, trigger: AdvancementTrigger) {
+        if cfg!(target_arch = "riscv32") {
+            return;
+        }
         match trigger {
             AdvancementTrigger::InventoryChanged => {
                 let mut inventory_items: Vec<predicate::InventoryItemSnapshot<'_>> = Vec::new();

@@ -1,17 +1,15 @@
 use arc_swap::ArcSwap;
 use futures::{FutureExt, future::join_all};
-use loader::{LoaderError, PluginLoader, native::NativePluginLoader};
+use loader::{LoaderError, PluginLoader};
+use portable_atomic::AtomicU64;
 use std::{
     any::Any,
     borrow::Cow,
     collections::{HashMap, HashSet},
     panic::AssertUnwindSafe,
     path::{Path, PathBuf},
-    pin::{Pin, pin},
-    sync::{
-        Arc, Mutex as SyncMutex, PoisonError, RwLock as SyncRwLock,
-        atomic::{AtomicBool, AtomicU64},
-    },
+    pin::Pin,
+    sync::{Arc, Mutex as SyncMutex, PoisonError, RwLock as SyncRwLock, atomic::AtomicBool},
     thread::ThreadId,
     time::Duration,
 };
@@ -619,13 +617,8 @@ impl PluginManager {
     /// Create a new plugin manager with the given extra loaders and the native fallback loader
     #[must_use]
     pub fn new(extra_loaders: Vec<Arc<dyn PluginLoader>>) -> Self {
-        // Place extra loaders (such as `WasmPluginLoader` and `NativeWitPluginLoader`) ahead of
-        // the legacy Rust-ABI `NativePluginLoader`, which matches any OS shared library extension.
         let loaders = extra_loaders
             .into_iter()
-            .chain(std::iter::once(
-                Arc::new(NativePluginLoader) as Arc<dyn PluginLoader>
-            ))
             .map(|loader| RegisteredLoader {
                 owner: None,
                 loader,
@@ -1904,27 +1897,6 @@ impl PluginManager {
         plugins.iter().any(|p| p.path == path)
     }
 
-    /// Get telemetry information for all active plugins.
-    #[must_use]
-    pub fn active_plugins_telemetry(&self) -> Vec<crate::telemetry::PluginInfo> {
-        let plugins = self
-            .plugins
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        plugins
-            .iter()
-            .filter(|p| p.is_active && p.instance.is_some())
-            .map(|p| crate::telemetry::PluginInfo {
-                name: p.metadata.name.clone(),
-                version: p.metadata.version.clone(),
-                language: p
-                    .loader_data
-                    .as_deref()
-                    .and_then(|data| p.loader.binding_language(data)),
-            })
-            .collect()
-    }
-
     /// Checks if plugin loaded
     #[must_use]
     pub fn is_plugin_loaded(&self, name: &str) -> bool {
@@ -2265,102 +2237,19 @@ impl PluginManager {
         });
     }
 
+    // This dedicated build has no plugin loader. Preserve event return values
+    // without retaining a dispatcher and one async handler per event type.
     #[must_use]
-    pub fn has_handlers<E: Payload + 'static>(&self) -> bool {
-        self.handlers
-            .load()
-            .get(E::get_name_static())
-            .is_some_and(|handlers| !handlers.is_empty())
+    pub const fn has_handlers<E: Payload + 'static>(&self) -> bool {
+        false
     }
 
-    #[expect(
-        clippy::expect_used,
-        reason = "Only the typed dispatch wrapper takes the payload, after handlers finish."
-    )]
-    async fn dispatch_event<E: Payload + 'static>(
-        server: &Arc<Server>,
-        event: E,
-        handlers: &[Arc<dyn DynEventHandler>],
-    ) -> E {
-        let slot = Arc::new(RwLock::new(Some(event)));
-
-        for handler in handlers.iter().filter(|handler| handler.is_blocking()) {
-            let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
-
-            handler
-                .handle_dyn(
-                    server,
-                    QueuedEvent(QueuedEventInner::ReadWrite(slot_clone.write_owned().await)),
-                )
-                .await;
-        }
-
-        join_all(
-            handlers
-                .iter()
-                .filter(|handler| !handler.is_blocking())
-                .map(|handler| {
-                    let slot_clone: Arc<RwLock<dyn EventSlot>> = slot.clone();
-                    async {
-                        handler
-                            .handle_dyn(
-                                server,
-                                QueuedEvent(QueuedEventInner::ReadOnly(
-                                    slot_clone.read_owned().await,
-                                )),
-                            )
-                            .await;
-                    }
-                }),
-        )
-        .await;
-
-        slot.write().await.take().expect("dispatch owns the event")
+    pub async fn fire<E: Payload + 'static>(&self, _server: &Arc<Server>, event: E) -> E {
+        event
     }
 
-    /// Returns the event after blocking handlers and notifications have finished.
-    pub async fn fire<E: Payload + 'static>(&self, server: &Arc<Server>, event: E) -> E {
-        let snapshot = self.handlers.load();
-        let Some(handlers) = snapshot
-            .get(E::get_name_static())
-            .filter(|handlers| !handlers.is_empty())
-        else {
-            return event;
-        };
-        Self::dispatch_event(server, event, handlers).await
-    }
-
-    /// Runs handlers synchronously, returning immediately when none are registered.
-    #[expect(
-        clippy::expect_used,
-        reason = "The pinned future stores the event before returning."
-    )]
-    pub fn fire_blocking<E: Payload + 'static>(&self, server: &Arc<Server>, event: E) -> E {
-        let snapshot = self.handlers.load();
-        let Some(handlers) = snapshot
-            .get(E::get_name_static())
-            .filter(|handlers| !handlers.is_empty())
-        else {
-            return event;
-        };
-
-        let mut result = None;
-        Self::block_on_dispatch(
-            server,
-            pin!(async {
-                result = Some(Self::dispatch_event(server, event, handlers).await);
-            }),
-        );
-        result.expect("blocking dispatch returned the event")
-    }
-
-    fn block_on_dispatch(server: &Arc<Server>, dispatch: Pin<&mut dyn Future<Output = ()>>) {
-        let dispatch = || server.runtime.block_on(dispatch);
-        if tokio::runtime::Handle::try_current().is_ok() {
-            tokio::task::block_in_place(dispatch);
-        } else {
-            dispatch();
-        }
+    pub fn fire_blocking<E: Payload + 'static>(&self, _server: &Arc<Server>, event: E) -> E {
+        event
     }
 
     #[expect(clippy::result_unit_err)]

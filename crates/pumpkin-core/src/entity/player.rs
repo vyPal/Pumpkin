@@ -789,132 +789,9 @@ pub struct Player {
     shoulders: Mutex<shoulders::Shoulders>,
 }
 
-use base64::prelude::*;
-use pumpkin_protocol::Property;
-use serde::Deserialize;
-
-// Bit masks for the Java skin pixels that Bedrock requires to be opaque.
-// Adapted from Geyser's SkinProvider under the MIT License.
-const SKIN_OPAQUE_MASK: &str = "AP//AAAAAAAA//8AAAAAAAD//wAAAAAAAP//AAAAAAAA//8AAAAAAAD//wAAAAAAAP//AAAAAAAA//8AAAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAADwD/D/D/8AAPAP8P8P/wAA8A/w/w//AADwD/D/D/8AAP///////w8A////////DwD///////8PAP///////w8A////////DwD///////8PAP///////w8A////////DwD///////8PAP///////w8A////////DwD///////8PAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADwD/APAAAAAPAP8A8AAAAA8A/wDwAAAADwD/APAAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAAD/////AAA=";
-const LEGACY_SKIN_OPAQUE_MASK: &str = "AP//AAAAAAAA//8AAAAAAAD//wAAAAAAAP//AAAAAAAA//8AAAAAAAD//wAAAAAAAP//AAAAAAAA//8AAAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAAD/////AAAAAP////8AAAAA/////wAAAADwD/D/D/APAPAP8P8P8A8A8A/w/w/wDwDwD/D/D/APAP////////8A/////////wD/////////AP////////8A/////////wD/////////AP////////8A/////////wD/////////AP////////8A/////////wD/////////AA==";
-
-#[derive(Deserialize)]
-struct TexturesProperty {
-    textures: Textures,
-}
-
-#[derive(Deserialize)]
-struct Textures {
-    #[serde(rename = "SKIN")]
-    skin: Option<SkinTexture>,
-}
-
-#[derive(Deserialize)]
-struct SkinTexture {
-    url: String,
-    #[serde(default)]
-    metadata: Option<SkinMetadata>,
-}
-
-#[derive(Deserialize)]
-struct SkinMetadata {
-    #[serde(default)]
-    model: Option<String>,
-}
-
-fn decode_skin_png(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
-    let mut decoder = png::Decoder::new(std::io::Cursor::new(bytes));
-    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
-    let mut reader = decoder.read_info().ok()?;
-    let width = reader.info().width;
-    let height = reader.info().height;
-    if width != 64 || (height != 32 && height != 64) {
-        return None;
-    }
-    let buf_size = reader.output_buffer_size()?;
-    let mut buf = vec![0u8; buf_size];
-    let output_info = reader.next_frame(&mut buf).ok()?;
-    buf.truncate(output_info.buffer_size());
-
-    let rgba = match output_info.color_type {
-        png::ColorType::Rgba => buf,
-        png::ColorType::Rgb => {
-            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-            for rgb in buf.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], u8::MAX]);
-            }
-            rgba
-        }
-        png::ColorType::Grayscale => {
-            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-            for &gray in &buf {
-                rgba.extend_from_slice(&[gray, gray, gray, u8::MAX]);
-            }
-            rgba
-        }
-        png::ColorType::GrayscaleAlpha => {
-            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
-            for ga in buf.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
-            }
-            rgba
-        }
-        png::ColorType::Indexed => return None,
-    };
-
-    if rgba.len() != (width * height * 4) as usize {
-        return None;
-    }
-
-    Some((width, height, rgba))
-}
-
 impl Player {
     pub const FULL_SLEEP_TICKS: u8 = 100;
     pub const SLEEP_TIMER_RESET_TICKS: u8 = 110;
-
-    pub async fn fetch_skin(
-        properties: &[Property],
-    ) -> Option<pumpkin_protocol::bedrock::client::Skin> {
-        let textures_prop = properties.iter().find(|p| &*p.name == "textures")?;
-        let decoded = BASE64_STANDARD
-            .decode(textures_prop.value.as_bytes())
-            .ok()?;
-        let textures: TexturesProperty = serde_json::from_slice(&decoded).ok()?;
-        let skin_texture = textures.textures.skin?;
-        let url = skin_texture.url;
-        let is_slim = skin_texture
-            .metadata
-            .as_ref()
-            .and_then(|m| m.model.as_deref())
-            .is_some_and(|model| model == "slim");
-
-        let client = pumpkin_auth::client();
-        let bytes = client.get(&url).send().await.ok()?.bytes().await.ok()?;
-        let (width, height, mut rgba) = decode_skin_png(&bytes)?;
-
-        let opaque_mask = BASE64_STANDARD
-            .decode(if height == 32 {
-                LEGACY_SKIN_OPAQUE_MASK
-            } else {
-                SKIN_OPAQUE_MASK
-            })
-            .ok()?;
-        for pixel_index in 0..(width * height) as usize {
-            if opaque_mask[pixel_index >> 3] & (1 << (pixel_index & 7)) != 0 {
-                rgba[pixel_index * 4 + 3] = u8::MAX;
-            }
-        }
-
-        let mut skin = pumpkin_protocol::bedrock::client::Skin::steve();
-        skin.set_slim(is_slim);
-        skin.image_width = width;
-        skin.image_height = height;
-        skin.skin_data = rgba;
-        skin.skin_id.clone_from(&url);
-        skin.full_id = url;
-        Some(skin)
-    }
 
     #[expect(clippy::too_many_lines, clippy::items_after_statements)]
     pub fn new(
@@ -5415,6 +5292,16 @@ impl Player {
     /// Rarly used, for example when waking up the player from a bed or their first time spawn. Otherwise, the `teleport` method should be used.
     /// The player should respond with the `SConfirmTeleport` packet.
     pub fn request_teleport(&self, position: Vector3<f64>, yaw: f32, pitch: f32) {
+        // Keep the entire player hitbox inside the 48-block border, even on /tp.
+        let position = if self.world().level.fixed_window {
+            Vector3::new(
+                position.x.clamp(-15.7, 31.7),
+                position.y,
+                position.z.clamp(-15.7, 31.7),
+            )
+        } else {
+            position
+        };
         // This is the ultra special magic code used to create the teleport id
         // This returns the old value
         // This operation wraps around on overflow.
@@ -10468,40 +10355,6 @@ mod tests {
         let java_block = 4.5f64;
         let bedrock_block = 5.0f64;
         assert!(bedrock_block > java_block);
-    }
-
-    #[test]
-    fn decode_skin_png_works() {
-        let mut png_bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut png_bytes, 64, 64);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            let data = vec![128u8; 64 * 64 * 4];
-            writer.write_image_data(&data).unwrap();
-        };
-
-        let decoded = super::decode_skin_png(&png_bytes);
-        assert!(decoded.is_some());
-        let (width, height, rgba) = decoded.unwrap();
-        assert_eq!(width, 64);
-        assert_eq!(height, 64);
-        assert_eq!(rgba.len(), 64 * 64 * 4);
-        assert_eq!(rgba[0], 128);
-
-        // Test invalid dimensions
-        let mut invalid_bytes = Vec::new();
-        {
-            let mut encoder = png::Encoder::new(&mut invalid_bytes, 32, 32);
-            encoder.set_color(png::ColorType::Rgba);
-            encoder.set_depth(png::BitDepth::Eight);
-            let mut writer = encoder.write_header().unwrap();
-            let data = vec![0u8; 32 * 32 * 4];
-            writer.write_image_data(&data).unwrap();
-        };
-        assert!(super::decode_skin_png(&invalid_bytes).is_none());
-        assert!(super::decode_skin_png(&[]).is_none());
     }
 
     #[test]

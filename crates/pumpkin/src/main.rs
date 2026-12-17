@@ -35,8 +35,6 @@ use pumpkin_util::text::{
 use tracing::warn;
 
 mod dedicated_server;
-mod game_test_server;
-mod world_upgrade;
 
 static MAIN_THREAD: OnceLock<ThreadId> = OnceLock::new();
 
@@ -51,7 +49,7 @@ fn warn_unknown_startup_arg(arg: &str) {
 // WARNING: All rayon calls from the tokio runtime must be non-blocking! This includes things
 // like `par_iter`. These should be spawned in the the rayon pool and then passed to the tokio
 // runtime with a channel! See `Level::fetch_chunks` as an example!
-#[tokio::main]
+#[tokio::main(worker_threads = 1)]
 async fn main() {
     let command = match parse_startup_command(std::env::args().skip(1), warn_unknown_startup_arg) {
         Ok(command) => command,
@@ -65,11 +63,9 @@ async fn main() {
 
     match command {
         StartupCommand::DedicatedServer(options) => dedicated_server::run(options).await,
-        StartupCommand::GameTestServer(options) => {
-            if let Err(error) = game_test_server::run(options).await {
-                tracing::error!("{error}");
-                exit(1);
-            }
+        StartupCommand::GameTestServer(_) => {
+            tracing::error!("GameTest is unavailable in the S31 server");
+            exit(1);
         }
     }
 }
@@ -77,11 +73,9 @@ async fn main() {
 fn initialize_runtime() {
     let _ = MAIN_THREAD.set(thread::current().id());
 
-    // reqwest uses `rustls-no-provider`, so install AWS-LC before creating clients.
-    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-
     // Initialize global Rayon thread pool with named worker threads
     let _ = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
         .thread_name(|i| format!("Rayon-Worker-{i}"))
         .build_global();
 

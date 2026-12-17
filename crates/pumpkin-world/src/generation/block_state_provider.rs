@@ -13,7 +13,7 @@ use pumpkin_util::{
 use super::noise::perlin::DoublePerlinNoiseSampler;
 use crate::generation::block_predicate::BlockPredicate;
 use crate::generation::proto_chunk::GenerationCache;
-use crate::world::{BlockAccessor, WorldPortalExt};
+use crate::world::WorldPortalExt;
 
 pub enum BlockStateProvider {
     Simple(SimpleStateProvider),
@@ -21,7 +21,6 @@ pub enum BlockStateProvider {
     NoiseThreshold(NoiseThresholdBlockStateProvider),
     NoiseProvider(NoiseBlockStateProvider),
     DualNoise(DualNoiseBlockStateProvider),
-    Pillar(PillarBlockStateProvider),
     RandomizedInt(RandomizedIntBlockStateProvider),
     Rule(RuleBasedBlockStateProvider),
 }
@@ -38,37 +37,8 @@ impl BlockStateProvider {
             Self::Simple(provider) => Some(provider.get(pos)),
             Self::Weighted(provider) => Some(provider.get(random)),
             Self::DualNoise(provider) => Some(provider.get(pos)),
-            Self::Pillar(provider) => Some(provider.get_with_random(random, pos)),
             Self::RandomizedInt(provider) => provider.get_for_bonemeal(random, pos),
             Self::Rule(_) => None,
-        }
-    }
-
-    pub fn get_state_for_world(
-        &self,
-        world: &dyn BlockAccessor,
-        random: &mut RandomGenerator,
-        pos: BlockPos,
-    ) -> &'static BlockState {
-        match self {
-            Self::Simple(provider) => provider.get(pos),
-            Self::Weighted(provider) => provider.get(random),
-            Self::NoiseThreshold(provider) => provider.get(random, pos),
-            Self::NoiseProvider(provider) => provider.get(pos),
-            Self::DualNoise(provider) => provider.get(pos),
-            Self::Pillar(provider) => provider.get_with_random(random, pos),
-            Self::RandomizedInt(provider) => provider.get_state_for_world(world, random, pos),
-            Self::Rule(provider) => {
-                for rule in &provider.rules {
-                    if rule.if_true.test_world(world, None, &pos) {
-                        return rule.then.get_state_for_world(world, random, pos);
-                    }
-                }
-                provider.fallback.as_ref().map_or_else(
-                    || world.get_block_state(&pos),
-                    |f| f.get_state_for_world(world, random, pos),
-                )
-            }
         }
     }
 
@@ -85,22 +55,8 @@ impl BlockStateProvider {
             Self::Simple(provider) => provider.get(pos),
             Self::Weighted(provider) => provider.get(random),
             Self::DualNoise(provider) => provider.get(pos),
-            Self::Pillar(provider) => provider.get_with_random(random, pos),
             Self::RandomizedInt(provider) => provider.get(random, pos, chunk, block_registry),
             Self::Rule(provider) => provider.get(block_registry, chunk, random, pos),
-        }
-    }
-
-    pub fn get_with_context<T: GenerationCache>(
-        &self,
-        block_registry: &dyn WorldPortalExt,
-        chunk: &T,
-        random: &mut RandomGenerator,
-        pos: BlockPos,
-    ) -> &'static BlockState {
-        match self {
-            Self::Rule(provider) => provider.get(block_registry, chunk, random, pos),
-            _ => self.get(random, pos, chunk, block_registry),
         }
     }
 
@@ -201,16 +157,6 @@ impl RandomizedIntBlockStateProvider {
             .map(|state| self.apply_property(state, random))
     }
 
-    pub fn get_state_for_world(
-        &self,
-        world: &dyn BlockAccessor,
-        random: &mut RandomGenerator,
-        pos: BlockPos,
-    ) -> &'static BlockState {
-        let state = self.source.get_state_for_world(world, random, pos);
-        self.apply_property(state, random)
-    }
-
     pub fn get<T: GenerationCache>(
         &self,
         random: &mut RandomGenerator,
@@ -220,58 +166,6 @@ impl RandomizedIntBlockStateProvider {
     ) -> &'static BlockState {
         let state = self.source.get(random, pos, chunk, block_registry);
         self.apply_property(state, random)
-    }
-}
-
-pub struct PillarBlockStateProvider {
-    pub state: &'static BlockState,
-}
-
-impl PillarBlockStateProvider {
-    #[must_use]
-    pub const fn get(&self, _pos: BlockPos) -> &'static BlockState {
-        self.state
-    }
-
-    #[must_use]
-    pub fn get_with_random(
-        &self,
-        random: &mut RandomGenerator,
-        _pos: BlockPos,
-    ) -> &'static BlockState {
-        use pumpkin_data::block_properties::{Axis, Facing};
-        let (axis, facing) = match random.next_bounded_i32(6) {
-            0 => (Axis::Y, Facing::Down),
-            1 => (Axis::Y, Facing::Up),
-            2 => (Axis::Z, Facing::North),
-            3 => (Axis::Z, Facing::South),
-            4 => (Axis::X, Facing::West),
-            _ => (Axis::X, Facing::East),
-        };
-        let block = Block::from_id(self.state.id.to_block_id());
-        if let Some(props_source) = block.properties(self.state.id) {
-            let mut prop_list = props_source.to_props();
-            let mut modified = false;
-            for p in &mut prop_list {
-                match p {
-                    pumpkin_data::Property::Axis(a) => {
-                        *a = axis;
-                        modified = true;
-                    }
-                    pumpkin_data::Property::Facing(f) => {
-                        *f = facing;
-                        modified = true;
-                    }
-                    _ => {}
-                }
-            }
-            if modified {
-                let new_props_obj = block.from_properties(prop_list.as_slice());
-                let new_state_id = new_props_obj.to_state_id(block);
-                return BlockState::from_id(new_state_id);
-            }
-        }
-        self.state
     }
 }
 

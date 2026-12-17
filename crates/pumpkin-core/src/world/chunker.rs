@@ -17,6 +17,9 @@ pub fn get_view_distance(player: &Player) -> NonZero<u8> {
     let Some(server) = player.world().server.upgrade() else {
         return fallback;
     };
+    if player.world().level.fixed_window {
+        return fallback;
+    }
     let max_view_distance = match player.client.as_ref() {
         ClientPlatform::Java(_) => server.advanced_config.networking.java.view_distance,
         ClientPlatform::Bedrock(_) => server.advanced_config.networking.bedrock.view_distance,
@@ -153,6 +156,11 @@ pub fn update_position(player: &Arc<Player>) {
         }
     }
     player.watched_section.store(new_cylindrical);
+    // Decorative packets never cause entity reads or acquire watchers.
+    let mut loading_chunks = loading_chunks;
+    let mut unloading_chunks = unloading_chunks;
+    loading_chunks.retain(|p| level.terrain_allowed(*p));
+    unloading_chunks.retain(|p| level.terrain_allowed(*p));
 
     // Make sure the watched section and the chunk watcher updates are async atomic. We want to
     // ensure what we unload when the player disconnects is correct.

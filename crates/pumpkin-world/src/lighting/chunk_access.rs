@@ -4,7 +4,7 @@ use crate::chunk::ChunkData;
 use crate::chunk::io::Dirtiable;
 use crate::chunk::palette::BlockPalette;
 use crate::level::Level;
-use crate::lighting::engine::LightProvider;
+use crate::lighting::provider::LightProvider;
 use pumpkin_data::BlockStateId;
 use pumpkin_data::{Block, BlockDirection};
 use pumpkin_util::math::position::BlockPos;
@@ -220,7 +220,7 @@ impl<'a> ChunkCursor<'a> {
     /// and returns the level to write, if any, plus what the caller needs afterwards. The
     /// `bool` says whether that write landed. `None` when the cell holds no light, which
     /// skips the block read. Out of the world above, and in a missing section, the level
-    /// reads as `P::PROTO_MISSING` and nothing can be written. Lock order: light then section.
+    /// reads as `P::MISSING` and nothing can be written. Lock order: light then section.
     pub(super) fn lower_light<P: LightProvider, R>(
         chunk: &ChunkData,
         cell: VerticalInChunk,
@@ -246,9 +246,7 @@ impl<'a> ChunkCursor<'a> {
         };
         let stored = target
             .as_ref()
-            .map_or(P::PROTO_MISSING, |(section, x, y, z)| {
-                section.get(*x, *y, *z)
-            });
+            .map_or(P::MISSING, |(section, x, y, z)| section.get(*x, *y, *z));
         if stored == 0 {
             return None;
         }

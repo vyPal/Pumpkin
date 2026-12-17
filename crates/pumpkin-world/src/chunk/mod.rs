@@ -10,9 +10,9 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_util::math::position::BlockPos;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use portable_atomic::AtomicU64;
 use std::sync::RwLock;
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::AtomicU64;
 use thiserror::Error;
 
 pub mod format;
@@ -75,62 +75,58 @@ pub struct ChunkStructureBounds {
 
 impl ChunkStructureBounds {
     #[must_use]
-    pub fn from_collectors<'a>(
-        chunk_x: i32,
-        chunk_z: i32,
-        collectors: impl IntoIterator<
-            Item = (
-                pumpkin_data::structures::StructureKeys,
-                &'a std::sync::Mutex<
-                    crate::generation::structure::structures::StructurePiecesCollector,
-                >,
-            ),
-        >,
-    ) -> Box<[Self]> {
-        let start_x = crate::generation::positions::chunk_pos::start_block_x(chunk_x);
-        let start_z = crate::generation::positions::chunk_pos::start_block_z(chunk_z);
-        let end_x = start_x + 15;
-        let end_z = start_z + 15;
-
-        let mut result: Vec<Self> = Vec::new();
-        for (structure, collector) in collectors {
-            if pumpkin_data::structures::Structure::get(&structure)
-                .spawn_overrides
-                .is_empty()
-            {
+    pub fn from_saved_chunk(chunk: &ChunkData) -> Box<[Self]> {
+        // Only use recorded structure pieces. Never reconstruct terrain from the seed.
+        use pumpkin_util::math::{block_box::BlockBox, vector3::Vector3};
+        let tags = chunk
+            .preserved_tags
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(starts) = tags
+            .get_compound("structures")
+            .and_then(|s| s.get_compound("starts"))
+        else {
+            return Box::new([]);
+        };
+        let mut result = Vec::new();
+        for (name, value) in &starts.child_tags {
+            let Some(structure) = pumpkin_data::structures::StructureKeys::from_name(name) else {
                 continue;
-            }
-            let mut guard = collector
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if guard.pieces.is_empty() {
+            };
+            let Some(children) = value
+                .extract_compound()
+                .and_then(|s| s.get_list("Children"))
+            else {
                 continue;
-            }
-            let bounding_box = guard.get_adjusted_bounding_box(&structure);
-            if bounding_box.max.x < start_x
-                || bounding_box.min.x > end_x
-                || bounding_box.max.z < start_z
-                || bounding_box.min.z > end_z
-            {
-                continue;
-            }
-            if result.iter().any(|existing| {
-                existing.structure == structure && existing.bounding_box == bounding_box
-            }) {
-                continue;
-            }
-            let pieces: Box<[pumpkin_util::math::block_box::BlockBox]> = guard
-                .pieces
+            };
+            let pieces: Vec<_> = children
                 .iter()
-                .map(|p| p.bounding_box())
-                .filter(|b| {
-                    b.max.x >= start_x && b.min.x <= end_x && b.max.z >= start_z && b.min.z <= end_z
+                .filter_map(|child| {
+                    let b = child.extract_compound()?.get_int_array("BB")?;
+                    if b.len() != 6 {
+                        return None;
+                    }
+                    Some(BlockBox {
+                        min: Vector3::new(b[0], b[1], b[2]),
+                        max: Vector3::new(b[3], b[4], b[5]),
+                    })
                 })
                 .collect();
+            let Some(mut bounding_box) = pieces.first().cloned() else {
+                continue;
+            };
+            for p in &pieces {
+                bounding_box.min.x = bounding_box.min.x.min(p.min.x);
+                bounding_box.min.y = bounding_box.min.y.min(p.min.y);
+                bounding_box.min.z = bounding_box.min.z.min(p.min.z);
+                bounding_box.max.x = bounding_box.max.x.max(p.max.x);
+                bounding_box.max.y = bounding_box.max.y.max(p.max.y);
+                bounding_box.max.z = bounding_box.max.z.max(p.max.z);
+            }
             result.push(Self {
                 structure,
                 bounding_box,
-                pieces,
+                pieces: pieces.into_boxed_slice(),
             });
         }
         result.into_boxed_slice()
@@ -152,7 +148,6 @@ pub struct ChunkData {
     pub light_engine: std::sync::Mutex<ChunkLight>,
     pub light_populated: AtomicBool,
     pub status: ChunkStatus,
-    pub blending_data: Option<crate::generation::blender::blending_data::BlendingData>,
     pub dirty: AtomicBool,
     pub inhabited_time: AtomicU64,
     pub custom_data: std::sync::Mutex<NbtCompound>,
@@ -474,31 +469,6 @@ impl ChunkSections {
     }
 
     #[must_use]
-    pub(crate) fn from_palettes(
-        block_sections: Box<[BlockPalette]>,
-        biome_sections: Box<[BiomePalette]>,
-        min_y: i32,
-    ) -> Self {
-        assert_eq!(
-            block_sections.len(),
-            biome_sections.len(),
-            "block and biome section counts must match"
-        );
-        let count = block_sections.len();
-        let (random_tick_sections, randomly_ticking_mask) =
-            Self::build_random_tick_sections_cache(&block_sections);
-
-        Self {
-            count,
-            block_sections: RwLock::new(block_sections),
-            random_tick_sections: RwLock::new(random_tick_sections),
-            randomly_ticking_mask: std::sync::atomic::AtomicU32::new(randomly_ticking_mask),
-            biome_sections: RwLock::new(biome_sections),
-            min_y,
-        }
-    }
-
-    #[must_use]
     pub fn get_block_absolute_y(
         &self,
         relative_x: usize,
@@ -776,9 +746,8 @@ impl ChunkData {
             light_engine: std::sync::Mutex::new(ChunkLight::default()),
             light_populated: std::sync::atomic::AtomicBool::new(false),
             status: ChunkStatus::Full,
-            blending_data: None,
             dirty: std::sync::atomic::AtomicBool::new(false),
-            inhabited_time: std::sync::atomic::AtomicU64::new(0),
+            inhabited_time: portable_atomic::AtomicU64::new(0),
             custom_data: std::sync::Mutex::new(NbtCompound::new()),
             sky_light_height_cache: std::sync::atomic::AtomicU32::new(0),
             preserved_tags: std::sync::Mutex::new(NbtCompound::new()),

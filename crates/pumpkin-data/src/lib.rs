@@ -81,7 +81,8 @@ pub mod sound {
 
 #[cfg(feature = "advancement")]
 #[rustfmt::skip]
-#[path = "generated/advancement.rs"]
+#[cfg_attr(not(target_arch = "riscv32"), path = "generated/advancement.rs")]
+#[cfg_attr(target_arch = "riscv32", path = "advancement_s31.rs")]
 pub mod advancement;
 
 #[cfg(feature = "advancement")]
@@ -118,10 +119,6 @@ pub mod tracked_data;
 #[path = "generated/meta_data_type.rs"]
 pub mod meta_data_type;
 
-#[cfg(feature = "noise_parameter")]
-#[rustfmt::skip]
-#[path = "generated/noise_parameter.rs"]
-pub mod noise_parameter;
 
 #[cfg(feature = "biome")]
 #[expect(clippy::unreachable)]
@@ -140,8 +137,6 @@ pub mod chunk {
     pub use super::biome::*;
     #[cfg(feature = "chunk_status")]
     pub use super::chunk_status::ChunkStatus;
-    #[cfg(feature = "noise_parameter")]
-    pub use super::noise_parameter::*;
 }
 
 #[cfg(feature = "game_event")]
@@ -226,10 +221,6 @@ pub mod world {
 }
 
 #[rustfmt::skip]
-#[path = "generated/placed_feature.rs"]
-pub mod placed_feature;
-
-#[rustfmt::skip]
 #[path = "generated/configured_feature.rs"]
 pub mod configured_feature;
 
@@ -270,11 +261,6 @@ pub mod bedrock_creative;
 #[path = "generated/bedrock_biome.rs"]
 pub mod bedrock_biome;
 
-#[cfg(feature = "bedrock_jigsaw")]
-#[rustfmt::skip]
-#[path = "generated/bedrock_jigsaw.rs"]
-pub mod bedrock_jigsaw;
-
 #[cfg(feature = "bedrock_recipe")]
 #[rustfmt::skip]
 #[path = "generated/bedrock_recipe.rs"]
@@ -290,10 +276,6 @@ pub mod bedrock_voxel_shape;
 #[path = "generated/tag.rs"]
 pub mod tag;
 
-#[cfg(feature = "noise_router")]
-#[rustfmt::skip]
-#[path = "generated/noise_router.rs"]
-pub mod noise_router;
 
 
 #[cfg(feature = "flower_pot")]
@@ -321,25 +303,9 @@ pub mod status_effect;
 #[path = "generated/structures.rs"]
 pub mod structures;
 
-#[cfg(feature = "structures")]
-#[rustfmt::skip]
-#[path = "generated/template_pool.rs"]
-pub mod template_pool;
 
-#[cfg(feature = "structures")]
-#[rustfmt::skip]
-#[path = "generated/processor_list.rs"]
-pub mod processor_list;
 
-#[cfg(feature = "structures")]
-#[rustfmt::skip]
-#[path = "generated/structure_metadata.rs"]
-pub mod structure_metadata;
 
-#[cfg(feature = "structures")]
-#[rustfmt::skip]
-#[path = "generated/structure_template.rs"]
-pub mod structure_template;
 
 #[cfg(feature = "test_instance")]
 #[rustfmt::skip]
@@ -504,23 +470,10 @@ pub use block_state::{BlockState, BlockStateId};
 #[cfg(feature = "block")]
 pub use blocks::{Block, BlockId, PropertyLookupError, SpawnFloorPredicate};
 
-#[cfg(feature = "material_rule")]
-#[rustfmt::skip]
-#[path = "generated/material_rule.rs"]
-pub mod material_rule;
 
-#[cfg(feature = "noise_settings")]
-#[rustfmt::skip]
-#[path = "generated/noise_settings.rs"]
-pub mod noise_settings;
 
-#[cfg(feature = "chunk_gen_settings")]
-pub use noise_settings as chunk_gen_settings;
 
-#[cfg(feature = "carver")]
-#[rustfmt::skip]
-#[path = "generated/carver.rs"]
-pub mod carver;
+
 
 #[cfg(feature = "villager")]
 #[rustfmt::skip]

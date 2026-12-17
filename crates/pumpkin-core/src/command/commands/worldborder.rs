@@ -68,6 +68,14 @@ fn set_size(
     time_in_ticks: i64,
 ) -> Result<i32, CommandSyntaxError> {
     let world = source.world().clone();
+    if world.level.fixed_window {
+        source.send_feedback(
+            TextComponent::text("The pre-generated world border is fixed."),
+            false,
+        );
+        return Ok(0);
+    }
+
     let (current, diff) = {
         let mut border = world
             .worldborder
@@ -137,6 +145,14 @@ fn set_size(
 
 fn set_center(source: &CommandSource, center: Vector2<f64>) -> Result<i32, CommandSyntaxError> {
     let world = source.world().clone();
+    if world.level.fixed_window {
+        source.send_feedback(
+            TextComponent::text("The pre-generated world border is fixed."),
+            false,
+        );
+        return Ok(0);
+    }
+
     let mut border = world
         .worldborder
         .lock()

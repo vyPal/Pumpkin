@@ -4,16 +4,13 @@
 //! into a runtime representation with palettes, entities, block info, and transformations.
 
 use std::io::Cursor;
-use std::sync::OnceLock;
 
-use pumpkin_data::structure_template::StaticStructureTemplate;
 use pumpkin_data::{Mirror, Rotation};
 use pumpkin_nbt::{compound::NbtCompound, nbt_compress::read_gzip_compound_tag, tag::NbtTag};
 use pumpkin_util::math::{block_box::BlockBox, vector3::Vector3};
 use thiserror::Error;
 
-use super::processor::StructureProcessor;
-use crate::generation::structure::structures::jigsaw::{JigsawBlock, JigsawJointType};
+use crate::generation::structure::structures::jigsaw::JigsawJointType;
 
 /// Errors that can occur when loading or saving a structure template.
 #[derive(Debug, Error)]
@@ -41,7 +38,6 @@ pub struct StructurePlaceSettings {
     pub ignore_entities: bool,
     pub apply_waterlogging: bool,
     pub known_shape: bool,
-    pub processors: Vec<StructureProcessor>,
     pub finalize_entities: bool,
     pub palette_index: Option<usize>,
 }
@@ -56,7 +52,6 @@ impl Default for StructurePlaceSettings {
             ignore_entities: false,
             apply_waterlogging: false,
             known_shape: false,
-            processors: Vec::new(),
             finalize_entities: false,
             palette_index: None,
         }
@@ -118,12 +113,6 @@ impl StructurePlaceSettings {
     }
 
     #[must_use]
-    pub fn add_processor(mut self, processor: StructureProcessor) -> Self {
-        self.processors.push(processor);
-        self
-    }
-
-    #[must_use]
     pub const fn get_mirror(&self) -> Mirror {
         self.mirror
     }
@@ -159,11 +148,6 @@ impl StructurePlaceSettings {
     }
 
     #[must_use]
-    pub fn get_processors(&self) -> &[StructureProcessor] {
-        &self.processors
-    }
-
-    #[must_use]
     pub const fn should_finalize_entities(&self) -> bool {
         self.finalize_entities
     }
@@ -189,20 +173,6 @@ impl StructurePlaceSettings {
     }
 }
 
-/// Lazily-parsed jigsaw blocks for a template.
-///
-/// Wrapped so the template's `Debug` derive does not require `JigsawBlock: Debug`.
-#[derive(Clone, Default)]
-struct JigsawBlockCache(Vec<JigsawBlock>);
-
-impl std::fmt::Debug for JigsawBlockCache {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("JigsawBlockCache")
-            .field(&self.0.len())
-            .finish()
-    }
-}
-
 /// A loaded structure template from an NBT file matching vanilla `StructureTemplate`.
 #[derive(Debug, Clone, Default)]
 pub struct StructureTemplate {
@@ -219,10 +189,6 @@ pub struct StructureTemplate {
     pub palette: Vec<PaletteEntry>,
     pub blocks: Vec<TemplateBlock>,
     pub entities: Vec<TemplateEntity>,
-
-    /// Jigsaw blocks parsed from the flat `blocks`/`palette` view, computed lazily
-    /// on first use so placement never rescans the template's block list.
-    jigsaw_blocks_cache: OnceLock<JigsawBlockCache>,
 }
 
 /// A single entry in the template's block palette.
@@ -274,16 +240,6 @@ impl PaletteEntry {
             name,
             properties,
             state_id: None,
-        }
-    }
-
-    /// Creates a palette entry from a pre-parsed static palette entry.
-    #[must_use]
-    pub fn from_static(entry: &pumpkin_data::structure_template::StaticPaletteEntry) -> Self {
-        Self {
-            name: entry.name.to_string(),
-            properties: entry.properties.to_vec(),
-            state_id: Some(entry.state_id),
         }
     }
 
@@ -502,82 +458,22 @@ impl JigsawBlockInfo {
 /// Represents a palette of block placements within a template.
 #[derive(Debug, Clone)]
 pub struct Palette {
-    blocks: PaletteBlocks,
+    blocks: Vec<StructureBlockInfo>,
     cached_jigsaws: Option<Vec<JigsawBlockInfo>>,
-}
-
-// Worldgen uses the indexed block list. Only expand a static palette for callers
-// that need a full StructureBlockInfo per position (e.g. saving a template).
-#[derive(Debug, Clone)]
-enum PaletteBlocks {
-    Owned(Vec<StructureBlockInfo>),
-    Packed {
-        source: StaticStructureTemplate,
-        index: usize,
-        expanded: OnceLock<Vec<StructureBlockInfo>>,
-    },
-}
-
-impl PaletteBlocks {
-    fn blocks(&self) -> &[StructureBlockInfo] {
-        match self {
-            Self::Owned(blocks) => blocks,
-            Self::Packed {
-                source,
-                index,
-                expanded,
-            } => expanded.get_or_init(|| Self::decode(source, *index).collect()),
-        }
-    }
-
-    fn decode(
-        source: &StaticStructureTemplate,
-        index: usize,
-    ) -> impl ExactSizeIterator<Item = StructureBlockInfo> {
-        let mut block_entities_map =
-            std::collections::HashMap::with_capacity(source.block_entities.len());
-        for be in source.block_entities {
-            let mut cursor = Cursor::new(be.nbt);
-            let mut reader = pumpkin_nbt::deserializer::NbtReadHelperJava::new(&mut cursor);
-            let nbt = pumpkin_nbt::Nbt::read_unnamed(&mut reader)
-                .map(|n| n.root_tag)
-                .unwrap_or_default();
-            block_entities_map.insert(be.pos, nbt);
-        }
-
-        let entries: Vec<_> = source.palettes[index]
-            .iter()
-            .map(PaletteEntry::from_static)
-            .collect();
-        source
-            .packed_blocks
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(move |&[x, y, z, state]| {
-                let pos = Vector3::new(i32::from(x), i32::from(y), i32::from(z));
-                let state = entries
-                    .get(state as usize)
-                    .cloned()
-                    .unwrap_or_else(|| PaletteEntry::new("minecraft:air".to_string()));
-                let nbt = block_entities_map.get(&[pos.x, pos.y, pos.z]).cloned();
-                StructureBlockInfo::new(pos, state, nbt)
-            })
-    }
 }
 
 impl Palette {
     #[must_use]
     pub const fn new(blocks: Vec<StructureBlockInfo>) -> Self {
         Self {
-            blocks: PaletteBlocks::Owned(blocks),
+            blocks,
             cached_jigsaws: None,
         }
     }
 
     #[must_use]
     pub fn blocks(&self) -> &[StructureBlockInfo] {
-        self.blocks.blocks()
+        &self.blocks
     }
 
     #[must_use]
@@ -592,7 +488,6 @@ impl Palette {
     pub fn jigsaws(&mut self) -> &[JigsawBlockInfo] {
         self.cached_jigsaws.get_or_insert_with(|| {
             self.blocks
-                .blocks()
                 .iter()
                 .filter(|b| b.state.name == "minecraft:jigsaw")
                 .map(|b| JigsawBlockInfo::of(b.clone()))
@@ -697,37 +592,6 @@ impl StructureTemplate {
 
     pub const fn palettes_mut(&mut self) -> &mut Vec<Palette> {
         &mut self.palettes
-    }
-
-    /// Returns the template's jigsaw blocks in template-local coordinates.
-    ///
-    /// Parsed once from the flat `blocks`/`palette` view and cached, rather than
-    /// being re-scanned and re-parsed on every placement attempt.
-    #[must_use]
-    pub fn jigsaw_blocks(&self) -> &[JigsawBlock] {
-        &self
-            .jigsaw_blocks_cache
-            .get_or_init(|| {
-                if let Some(name) = &self.name
-                    && let Some(meta) =
-                        pumpkin_data::structure_metadata::StaticStructureMetadataList::get(name)
-                {
-                    return JigsawBlockCache(meta.jigsaws.iter().map(JigsawBlock::from).collect());
-                }
-
-                JigsawBlockCache(
-                    self.blocks
-                        .iter()
-                        .filter_map(|block| {
-                            JigsawBlock::from_template_block(
-                                block,
-                                &self.palette[block.state as usize],
-                            )
-                        })
-                        .collect(),
-                )
-            })
-            .0
     }
 
     #[must_use]
@@ -1063,63 +927,10 @@ impl StructureTemplate {
         Ok(template)
     }
 
-    /// Loads a structure template from a pre-parsed static template definition.
-    pub fn from_static(
-        static_template: &pumpkin_data::structure_template::StaticStructureTemplate,
-    ) -> Result<Self, TemplateError> {
-        let size = Vector3::new(
-            static_template.size[0],
-            static_template.size[1],
-            static_template.size[2],
-        );
-        let author = static_template.author.to_string();
-
-        let mut entity_info_list = Vec::with_capacity(static_template.entities.len());
-        for e in static_template.entities {
-            let mut cursor = Cursor::new(e.nbt);
-            let mut reader = pumpkin_nbt::deserializer::NbtReadHelperJava::new(&mut cursor);
-            let nbt = pumpkin_nbt::Nbt::read_unnamed(&mut reader)
-                .map(|n| n.root_tag)
-                .unwrap_or_default();
-            entity_info_list.push(StructureEntityInfo::new(
-                Vector3::new(e.pos[0], e.pos[1], e.pos[2]),
-                Vector3::new(e.block_pos[0], e.block_pos[1], e.block_pos[2]),
-                nbt,
-            ));
-        }
-
-        let palettes = (0..static_template.palettes.len())
-            .map(|index| Palette {
-                blocks: PaletteBlocks::Packed {
-                    source: *static_template,
-                    index,
-                    expanded: OnceLock::new(),
-                },
-                cached_jigsaws: None,
-            })
-            .collect();
-
-        let mut template = Self {
-            palettes,
-            entity_info_list,
-            size,
-            author,
-            name: None,
-            palette: Vec::new(),
-            blocks: Vec::new(),
-            entities: Vec::new(),
-            jigsaw_blocks_cache: OnceLock::new(),
-        };
-
-        template.sync_legacy_fields();
-        Ok(template)
-    }
-
     /// Loads the structure template from an NBT compound matching vanilla 1:1.
     pub fn load(&mut self, compound: &NbtCompound) -> Result<(), TemplateError> {
         self.palettes.clear();
         self.entity_info_list.clear();
-        self.jigsaw_blocks_cache = OnceLock::new();
 
         // 1. size
         self.size = Self::parse_size(compound)?;
@@ -1327,12 +1138,7 @@ impl StructureTemplate {
                 state: simple_palette.id_for(b.state),
                 nbt: b.nbt,
             };
-            let blocks = match &main_palette.blocks {
-                PaletteBlocks::Packed { source, index, .. } => {
-                    PaletteBlocks::decode(source, *index).map(indexed).collect()
-                }
-                PaletteBlocks::Owned(blocks) => blocks.iter().cloned().map(indexed).collect(),
-            };
+            let blocks = main_palette.blocks.iter().cloned().map(indexed).collect();
             self.palette = simple_palette.entries;
             self.blocks = blocks;
         } else {
@@ -1513,36 +1319,6 @@ mod tests {
     use pumpkin_data::block_properties::{Facing, Half, Property};
 
     use super::*;
-
-    #[test]
-    fn packed_palettes_preserve_block_order_and_states() -> Result<(), TemplateError> {
-        let source =
-            pumpkin_data::structure_template::get_structure_template("shipwreck/with_mast")
-                .ok_or(TemplateError::MissingField("shipwreck"))?;
-        let template = StructureTemplate::from_static(source)?;
-        assert!(template.palettes.len() > 1);
-        for (palette, entries) in template.palettes.iter().zip(source.palettes) {
-            let blocks = palette.blocks();
-            assert_eq!(blocks.len(), source.packed_blocks.len() / 4);
-            for (block, &[x, y, z, state]) in
-                blocks.iter().zip(source.packed_blocks.as_chunks::<4>().0)
-            {
-                assert_eq!(
-                    block.pos,
-                    Vector3::new(i32::from(x), i32::from(y), i32::from(z))
-                );
-                assert_eq!(
-                    block.state,
-                    PaletteEntry::from_static(&entries[state as usize])
-                );
-            }
-        }
-        for (flat, expanded) in template.blocks.iter().zip(template.palettes[0].blocks()) {
-            assert_eq!(template.palette[flat.state as usize], expanded.state);
-            assert_eq!(flat.nbt, expanded.nbt);
-        }
-        Ok(())
-    }
 
     #[test]
     fn palette_entry_creation() {

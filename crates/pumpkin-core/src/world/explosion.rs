@@ -969,7 +969,9 @@ impl<'a> Explosion<'a> {
         // must not change which blocks this explosion breaks. `Keep` counts them too, for the packet.
         // Covers the rays (at most 1.74 × power long) and the entity search box (2 × power + 1).
         let chunks = ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 2.0);
+        let rays = std::time::Instant::now();
         let candidate_blocks = self.get_blocks_to_destroy(world, &chunks);
+        let rays_elapsed = rays.elapsed();
         let blocks = if self.source.is_some() {
             self.fire_entity_explode_event(world, candidate_blocks)?
         } else {
@@ -980,8 +982,11 @@ impl<'a> Explosion<'a> {
             pumpkin_data::game_event::GameEvent::Explode.name(),
             self.pos,
         );
+        let damage = std::time::Instant::now();
         self.damage_entities(world, &chunks);
+        let damage_elapsed = damage.elapsed();
         drop(chunks);
+        let block_work = std::time::Instant::now();
 
         let count = match self.block_interaction {
             BlockInteraction::Keep => blocks.len() as u32,
@@ -1053,6 +1058,11 @@ impl<'a> Explosion<'a> {
                 blocks.len() as u32
             }
         };
+        if let Some(server) = world.server.upgrade() {
+            server
+                .s31
+                .explosion([rays_elapsed, damage_elapsed, block_work.elapsed()]);
+        }
         Some(count)
     }
 }

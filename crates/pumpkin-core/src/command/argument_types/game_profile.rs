@@ -10,7 +10,6 @@ use crate::command::errors::command_syntax_error::CommandSyntaxError;
 use crate::command::errors::error_types::CommandErrorType;
 use crate::command::string_reader::StringReader;
 use crate::command::suggestion::suggestions::{Suggestions, SuggestionsBuilder};
-use crate::net::authentication::lookup_profile_by_name_blocking;
 use crate::net::{GameProfile, offline_uuid};
 use crate::server::Server;
 use arc_swap::ArcSwap;
@@ -80,24 +79,7 @@ impl GameProfileResult {
                     return Ok(vec![profile]);
                 }
 
-                if server.advanced_config.networking.java.online_mode {
-                    match lookup_profile_by_name_blocking(
-                        name,
-                        &server.advanced_config.networking.java.authentication,
-                        Some(&server.runtime),
-                    ) {
-                        Ok(Some((uuid, resolved_name))) => {
-                            server
-                                .data
-                                .user_cache
-                                .write()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                                .upsert(uuid, resolved_name.clone());
-                            Ok(vec![Self::profile_from_uuid_name(uuid, resolved_name)])
-                        }
-                        _ => Err(Self::unknown_player_syntax_error()),
-                    }
-                } else {
+                {
                     let profile = Self::profile_from_uuid_name(offline_uuid(name), name.clone());
                     server
                         .data

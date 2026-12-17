@@ -6,6 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+portable-atomic.workspace = true
 pumpkin-protocol.workspace = true
 pumpkin-data = { workspace = true, features = [
     "item",

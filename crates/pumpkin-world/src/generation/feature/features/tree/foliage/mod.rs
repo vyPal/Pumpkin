@@ -1,12 +1,10 @@
 use acacia::AcaciaFoliagePlacer;
 use blob::BlobFoliagePlacer;
-use bush::BushFoliagePlacer;
 use cherry::CherryFoliagePlacer;
 use dark_oak::DarkOakFoliagePlacer;
 use fancy::LargeOakFoliagePlacer;
 use jungle::JungleFoliagePlacer;
 use mega_pine::MegaPineFoliagePlacer;
-use pine::PineFoliagePlacer;
 use poplar::PoplarFoliagePlacer;
 use pumpkin_data::BlockDirection;
 use pumpkin_data::block_properties::{BlockProperties, OakLeavesLikeProperties};
@@ -24,13 +22,11 @@ use crate::generation::proto_chunk::GenerationCache;
 
 pub mod acacia;
 pub mod blob;
-pub mod bush;
 pub mod cherry;
 pub mod dark_oak;
 pub mod fancy;
 pub mod jungle;
 pub mod mega_pine;
-pub mod pine;
 pub mod poplar;
 pub mod random_spread;
 pub mod spruce;
@@ -136,13 +132,6 @@ impl FoliagePlacer {
                 offset,
                 foliage_provider,
             ));
-        }
-    }
-
-    pub fn get_random_radius(&self, random: &mut RandomGenerator, base_height: i32) -> i32 {
-        match &self.r#type {
-            FoliageType::Pine(_) => PineFoliagePlacer::get_random_radius(self, random, base_height),
-            _ => self.radius.get(random),
         }
     }
 
@@ -278,9 +267,7 @@ impl FoliagePlacer {
 pub enum FoliageType {
     Blob(BlobFoliagePlacer),
     Spruce(SpruceFoliagePlacer),
-    Pine(PineFoliagePlacer),
     Acacia(AcaciaFoliagePlacer),
-    Bush(BushFoliagePlacer),
     Fancy(LargeOakFoliagePlacer),
     Jungle(JungleFoliagePlacer),
     MegaPine(MegaPineFoliagePlacer),
@@ -322,25 +309,7 @@ impl FoliageType {
                 offset,
                 foliage_provider,
             ),
-            Self::Pine(pine) => pine.generate(
-                chunk,
-                random,
-                node,
-                foliage_height,
-                radius,
-                offset,
-                foliage_provider,
-            ),
             Self::Acacia(acacia) => acacia.generate(
-                chunk,
-                random,
-                node,
-                foliage_height,
-                radius,
-                offset,
-                foliage_provider,
-            ),
-            Self::Bush(bush) => bush.generate(
                 chunk,
                 random,
                 node,
@@ -424,9 +393,7 @@ impl FoliageType {
         match self {
             Self::Blob(blob) => blob.get_random_height(),
             Self::Spruce(spruce) => spruce.get_random_height(random, trunk_height),
-            Self::Pine(pine) => pine.get_random_height(random),
             Self::Acacia(_acacia) => AcaciaFoliagePlacer::get_random_height(),
-            Self::Bush(bush) => bush.get_random_height(),
             Self::Fancy(fancy) => fancy.get_random_height(),
             Self::Jungle(jungle) => jungle.get_random_height(),
             Self::MegaPine(mega_pine) => mega_pine.get_random_height(random),

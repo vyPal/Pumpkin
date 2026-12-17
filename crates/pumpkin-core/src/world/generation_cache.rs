@@ -11,12 +11,8 @@ use pumpkin_util::{
     math::{position::BlockPos, vector2::Vector2, vector3::Vector3},
 };
 use pumpkin_world::{
-    ProtoChunk,
     chunk::ChunkHeightmapType,
-    generation::{
-        blender::blending_data::BlendingData, height_limit::HeightLimitView,
-        proto_chunk::GenerationCache,
-    },
+    generation::{height_limit::HeightLimitView, proto_chunk::GenerationCache},
     world::{BlockAccessor, BlockFlags},
 };
 use rustc_hash::FxHashMap;
@@ -26,7 +22,7 @@ use crate::world::World;
 
 pub struct WorldGenerationCache {
     world: Arc<World>,
-    center: ProtoChunk,
+
     pending: Vec<(BlockPos, BlockStateId)>,
     overlay: FxHashMap<BlockPos, BlockStateId>,
     block_entities: Vec<NbtCompound>,
@@ -34,12 +30,10 @@ pub struct WorldGenerationCache {
 
 impl WorldGenerationCache {
     #[must_use]
-    pub fn new(world: Arc<World>, pos: &BlockPos) -> Self {
-        let generator = world.level.world_gen.load();
-        let center = ProtoChunk::new(pos.0.x >> 4, pos.0.z >> 4, &generator);
+    pub fn new(world: Arc<World>, _pos: &BlockPos) -> Self {
         Self {
             world,
-            center,
+
             pending: Vec::new(),
             overlay: FxHashMap::default(),
             block_entities: Vec::new(),
@@ -111,32 +105,12 @@ impl BlockAccessor for WorldGenerationCache {
 }
 
 impl GenerationCache for WorldGenerationCache {
-    fn get_center_chunk_mut(&mut self) -> &mut ProtoChunk {
-        &mut self.center
-    }
-
     fn get_sky_light_level(&self, pos: &BlockPos) -> u8 {
         self.world.get_sky_light_level(pos)
     }
 
     fn get_block_light_level(&self, pos: &BlockPos) -> u8 {
         self.world.get_block_light_level(pos).unwrap_or(0)
-    }
-
-    fn get_center_chunk(&self) -> &ProtoChunk {
-        &self.center
-    }
-
-    fn get_chunk_mut(&mut self, _chunk_x: i32, _chunk_z: i32) -> Option<&mut ProtoChunk> {
-        None
-    }
-
-    fn get_chunk(&self, _chunk_x: i32, _chunk_z: i32) -> Option<&ProtoChunk> {
-        None
-    }
-
-    fn try_get_proto_chunk(&self, _chunk_x: i32, _chunk_z: i32) -> Option<&ProtoChunk> {
-        None
     }
 
     fn get_block_state(&self, pos: &Vector3<i32>) -> BlockStateId {
@@ -197,7 +171,7 @@ impl GenerationCache for WorldGenerationCache {
         self.world.get_biome(&BlockPos::new(x, y, z))
     }
 
-    fn get_blending_data(&self, _chunk_x: i32, _chunk_z: i32) -> Option<&BlendingData> {
-        None
+    fn get_sea_level(&self) -> i32 {
+        self.world.sea_level
     }
 }

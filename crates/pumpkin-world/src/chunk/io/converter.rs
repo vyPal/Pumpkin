@@ -706,12 +706,13 @@ mod tests {
             },
             tick::scheduler::ChunkTickScheduler,
         };
+        use portable_atomic::AtomicU64;
         use pumpkin_data::{Block, chunk::ChunkStatus};
         use pumpkin_nbt::{compound::NbtCompound, tag::NbtTag};
         use rustc_hash::FxHashMap;
         use std::sync::{
             Mutex,
-            atomic::{AtomicBool, AtomicU32, AtomicU64},
+            atomic::{AtomicBool, AtomicU32},
         };
 
         let dir = TempDir::new().unwrap();
@@ -738,7 +739,6 @@ mod tests {
             light_populated: AtomicBool::new(true),
             status: ChunkStatus::Full,
             dirty: AtomicBool::new(false),
-            blending_data: None,
             inhabited_time: AtomicU64::new(12345),
             custom_data: Mutex::new(NbtCompound::default()),
             sky_light_height_cache: AtomicU32::new(0),

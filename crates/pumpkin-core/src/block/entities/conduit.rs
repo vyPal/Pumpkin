@@ -1,6 +1,7 @@
 use super::BlockEntity;
 use crate::{entity::EntityBase, world::World};
 use crossbeam::atomic::AtomicCell;
+use portable_atomic::AtomicI64;
 use pumpkin_data::{
     damage::DamageType,
     effect::StatusEffect,
@@ -13,7 +14,7 @@ use pumpkin_util::math::{boundingbox::BoundingBox, position::BlockPos, vector3::
 use rand::{RngExt, seq::IndexedRandom};
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicI64, Ordering},
+    atomic::{AtomicBool, Ordering},
 };
 use uuid::Uuid;
 

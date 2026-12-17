@@ -1,6 +1,7 @@
+use portable_atomic::AtomicI64;
 use std::sync::{
     Arc, Mutex as StdMutex,
-    atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering},
+    atomic::{AtomicBool, AtomicI32, Ordering},
 };
 
 use pumpkin_data::tracked_data;

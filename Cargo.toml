@@ -3,8 +3,6 @@ resolver = "3"
 members = [
     "crates/pumpkin",
     "crates/pumpkin-core",
-    "crates/pumpkin-api-macros",
-    "crates/pumpkin-auth",
     "crates/pumpkin-codecs",
     "crates/pumpkin-command",
     "crates/pumpkin-config",
@@ -14,18 +12,9 @@ members = [
     "crates/pumpkin-inventory",
     "crates/pumpkin-macros",
     "crates/pumpkin-nbt",
-    "crates/pumpkin-native-wit",
-    "crates/pumpkin-native-wit-macro",
-    "crates/pumpkin-plugin-api",
-    "crates/pumpkin-plugin-runtime",
-    "crates/pumpkin-plugin-utils",
     "crates/pumpkin-protocol",
     "crates/pumpkin-util",
-    "crates/pumpkin-wasm-host",
     "crates/pumpkin-world",
-    "tools/pumpkin-codegen",
-    "tools/pumpkin-fuzzer",
-    "tools/pumpkin-headless-client-bot",
 ]
 
 # [workspace.lints.rust]
@@ -142,9 +131,6 @@ codegen-units = 16
 [profile.release.package.pumpkin-protocol]
 codegen-units = 16
 
-[profile.release.package.pumpkin-wasm-host]
-codegen-units = 16
-
 [profile.bench]
 debug = true
 
@@ -157,6 +143,7 @@ strip = false
 debug = false
 
 [workspace.dependencies]
+portable-atomic = "1.15"
 tokio = { version = "1.54", default-features = false }
 syn = { version = "3.0", default-features = false, features = [
     "full",

@@ -2,9 +2,8 @@ use pumpkin_data::block_properties::{DoubleBlockHalf, TallSeagrassLikeProperties
 use pumpkin_data::{Block, BlockId, BlockState, BlockStateId};
 use pumpkin_util::math::position::BlockPos;
 use pumpkin_util::random::{RandomGenerator, RandomImpl, xoroshiro128::Xoroshiro};
-use pumpkin_world::generation::feature::{
-    configured_features::{BONE_MEAL_FEATURES, CONFIGURED_FEATURES, ConfiguredFeature},
-    placed_features::{Feature, PLACED_FEATURES},
+use pumpkin_world::generation::feature::configured_features::{
+    CONFIGURED_FEATURES, ConfiguredFeature,
 };
 use pumpkin_world::tick::TickPriority;
 use pumpkin_world::world::BlockFlags;
@@ -166,17 +165,7 @@ fn biome_bonemeal_state(
     world: &crate::world::World,
     position: BlockPos,
 ) -> Option<(&'static BlockState, bool)> {
-    let features: Vec<_> = world
-        .get_biome(&position)
-        .features
-        .iter()
-        .flat_map(|step| step.iter())
-        .filter_map(|key| PLACED_FEATURES.get(key))
-        .filter_map(|feature| match &feature.feature {
-            Feature::Named(key) if BONE_MEAL_FEATURES.contains(key) => Some(*key),
-            Feature::Named(_) | Feature::Inlined(_) => None,
-        })
-        .collect();
+    let features = world.get_biome(&position).flowers;
     if features.is_empty() {
         return None;
     }

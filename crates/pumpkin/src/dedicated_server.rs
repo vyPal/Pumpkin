@@ -1,18 +1,10 @@
-use std::{
-    process::exit,
-    sync::{Arc, atomic::Ordering},
-    time::Instant,
-};
+use std::{process::exit, sync::atomic::Ordering, time::Instant};
 
 use pumpkin::DedicatedServerOptions;
 use pumpkin_config::{LoadConfiguration, PumpkinConfig};
-use pumpkin_core::{
-    PumpkinServer, SERVER_EXIT_CODE, data::VanillaData, plugin::loader::PluginLoader,
-};
+use pumpkin_core::{PumpkinServer, SERVER_EXIT_CODE, data::VanillaData};
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_util::text::{TextComponent, color::NamedColor};
-use pumpkin_wasm_host::WasmPluginLoader;
-use pumpkin_world::{CURRENT_BEDROCK_MC_PROTOCOL, CURRENT_BEDROCK_MC_VERSION};
 use tracing::{debug, info, warn};
 
 const CARGO_PKG_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -33,49 +25,20 @@ pub async fn run(options: DedicatedServerOptions) {
 
     pumpkin_core::init_logger(&config.advanced);
 
-    if let Some(target_arg) = options.convert_world {
-        let anvil_default = match &config.advanced.world.chunk {
-            pumpkin_config::chunk::ChunkConfig::Anvil(cfg) => cfg.clone(),
-            _ => pumpkin_config::chunk::AnvilChunkConfig::default(),
-        };
-        let Some(target_config) =
-            pumpkin_world::chunk::io::converter::parse_chunk_config(&target_arg, anvil_default)
-        else {
-            tracing::error!(
-                "Unknown chunk format '{target_arg}'. Expected 'pump', 'anvil', or 'linear'."
-            );
-            exit(1);
-        };
-        let target_format =
-            pumpkin_world::chunk::io::converter::RegionFormat::from_config(&target_config);
-        let world_dir = exec_dir.join(config.basic.get_world_path());
-        info!(
-            "Converting world at {} to {} format...",
-            world_dir.display(),
-            target_format.name()
-        );
-        match pumpkin_world::chunk::io::converter::convert_world(&world_dir, &target_config, true) {
-            Ok(stats) => {
-                info!(
-                    "Converted {} region(s) ({} chunk(s)) to {} format in {}ms",
-                    stats.regions_converted,
-                    stats.chunks_converted,
-                    target_format.name(),
-                    time.elapsed().as_millis()
-                );
-                exit(0);
-            }
-            Err(err) => {
-                tracing::error!("World conversion failed: {err}");
-                exit(1);
-            }
-        }
+    if options.convert_world.is_some()
+        || !matches!(
+            config.advanced.world.chunk,
+            pumpkin_config::chunk::ChunkConfig::Anvil(_)
+        )
+    {
+        tracing::error!("Prepare an Anvil world on the host before starting the S31 server");
+        exit(1);
     }
 
     info!(
         "{}",
         TextComponent::text(format!(
-            "Starting {} {} Java Minecraft (Protocol {}) | {} Bedrock (Protocol {})",
+            "Starting {} {} Java Minecraft (Protocol {})",
             TextComponent::text("Pumpkin")
                 .color_named(NamedColor::Gold)
                 .to_pretty_console(),
@@ -85,12 +48,6 @@ pub async fn run(options: DedicatedServerOptions) {
             TextComponent::text(CURRENT_MC_VERSION.protocol_version().to_string())
                 .color_named(NamedColor::DarkBlue)
                 .to_pretty_console(),
-            TextComponent::text(CURRENT_BEDROCK_MC_VERSION)
-                .color_named(NamedColor::Gold)
-                .to_pretty_console(),
-            TextComponent::text(CURRENT_BEDROCK_MC_PROTOCOL.to_string())
-                .color_named(NamedColor::DarkBlue)
-                .to_pretty_console()
         ))
         .to_pretty_console(),
     );
@@ -114,21 +71,15 @@ pub async fn run(options: DedicatedServerOptions) {
     print_support_links_and_warning();
 
     let upgrade_started = Instant::now();
-    crate::world_upgrade::check(&exec_dir.join(config.basic.get_world_path()));
-    let upgrade_time = upgrade_started.elapsed();
 
-    let wasm_loader = Arc::new(WasmPluginLoader::new(
-        config.advanced.plugins.verify_signatures,
-    ));
-    let native_wit_loader = Arc::new(wasm_loader.native_wit_loader());
-    let plugin_loaders: Vec<Arc<dyn PluginLoader>> = vec![wasm_loader, native_wit_loader];
+    let upgrade_time = upgrade_started.elapsed();
 
     let pumpkin_server = PumpkinServer::new(
         config.basic,
         config.advanced,
         config.telemetry,
         vanilla_data,
-        plugin_loaders,
+        Vec::new(),
         true,
     )
     .await
@@ -151,7 +102,7 @@ pub async fn run(options: DedicatedServerOptions) {
     );
     let advanced_config = &pumpkin_server.server.advanced_config;
     info!(
-        "Server is now running. Connect using port: {}{}{}",
+        "Server is now running. Connect using port: {}",
         if advanced_config.networking.java.enabled {
             format!(
                 "{} {}",
@@ -165,27 +116,6 @@ pub async fn run(options: DedicatedServerOptions) {
         } else {
             TextComponent::text(String::new()).to_pretty_console()
         },
-        if advanced_config.networking.java.enabled && advanced_config.networking.bedrock.enabled {
-            " | " // Separator if both are enabled
-        } else {
-            ""
-        },
-        if advanced_config.networking.bedrock.enabled {
-            format!(
-                "{} {}",
-                TextComponent::text("Bedrock Edition:")
-                    .color_named(NamedColor::Gold)
-                    .to_pretty_console(),
-                TextComponent::text(format!(
-                    "{}",
-                    advanced_config.networking.bedrock.nethernet.address
-                ))
-                .color_named(NamedColor::DarkBlue)
-                .to_pretty_console()
-            )
-        } else {
-            TextComponent::text(String::new()).to_pretty_console()
-        }
     );
 
     pumpkin_server.start().await;

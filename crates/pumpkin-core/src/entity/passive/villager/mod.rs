@@ -1,4 +1,5 @@
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
+use portable_atomic::AtomicI64;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Weak};
 use uuid::Uuid;
 
@@ -556,20 +557,12 @@ impl VillagerEntity {
     fn create_explorer_map(&self, destination: &str, given: &ItemStack) -> Option<ItemStack> {
         use pumpkin_data::data_component::DataComponent;
         use pumpkin_data::data_component_impl::{DataComponentImpl, ItemNameImpl, MapIdImpl};
-        use pumpkin_data::structures::StructureSet;
-        use pumpkin_world::generation::generator::structure_finder::find_nearest_structure_start;
-
-        let (structure_set, structure, name, icon_type) = explorer_map_target(destination)?;
+        let (_, structure, name, icon_type) = explorer_map_target(destination)?;
 
         let world = self.get_entity().world.load().clone();
-        let generator = world.level.world_gen();
-        let (target, _) = find_nearest_structure_start(
-            self.get_entity().block_pos.load(),
-            StructureSet::get(structure_set)?,
-            &[structure],
-            100,
-            &generator,
-        )?;
+        let target = world
+            .level
+            .nearest_loaded_structure(self.get_entity().block_pos.load(), &[structure])?;
         let server = world.server.upgrade()?;
         let map_id = server.next_map_id();
         let map = server.map_manager.create_map(

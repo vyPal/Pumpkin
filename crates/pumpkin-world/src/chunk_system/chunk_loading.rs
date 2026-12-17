@@ -1,5 +1,4 @@
 use super::{ChunkLevel, ChunkPos, HashMapType, LevelChannel};
-use crate::chunk_system::chunk_state::StagedChunkEnum; // Fixed path
 use std::cmp::min;
 use std::collections::hash_map::Entry;
 use std::fmt::Write;
@@ -8,9 +7,9 @@ use std::sync::Arc;
 use tracing::debug;
 
 pub struct ChunkLoading {
+    fixed: bool,
     pub is_priority_dirty: bool,
     pub pos_level: ChunkLevel,
-    change: HashMapType<ChunkPos, (StagedChunkEnum, StagedChunkEnum)>,
     /// Levels written to `pos_level` since the last send, in order, with `MAX_LEVEL` for
     /// removed entries.
     level_change: Vec<(ChunkPos, i8)>,
@@ -20,9 +19,8 @@ pub struct ChunkLoading {
 }
 
 impl ChunkLoading {
-    // pub const FULL_CHUNK_LEVEL: i8 = 33;
     pub const FULL_CHUNK_LEVEL: i8 = 43;
-    pub const MAX_LEVEL: i8 = 49; // level 49 will be unloaded.
+    pub const MAX_LEVEL: i8 = Self::FULL_CHUNK_LEVEL + 1; // No partial terrain stages.
     fn debug_check_error(&self) -> bool {
         let mut temp = ChunkLevel::default();
         for (ticket_pos, levels) in &self.ticket {
@@ -116,9 +114,9 @@ impl ChunkLoading {
 
     pub fn new(sender: Arc<LevelChannel>) -> Self {
         Self {
+            fixed: false,
             is_priority_dirty: true,
             pos_level: ChunkLevel::default(),
-            change: HashMapType::default(),
             level_change: Vec::new(),
             ticket: HashMapType::default(),
             high_priority: Vec::new(),
@@ -126,43 +124,24 @@ impl ChunkLoading {
         }
     }
 
-    fn record_change(
-        change: &mut HashMapType<ChunkPos, (StagedChunkEnum, StagedChunkEnum)>,
-        level_change: &mut Vec<(ChunkPos, i8)>,
-        pos: ChunkPos,
-        old_level: i8,
-        new_level: i8,
-    ) {
-        if old_level == new_level {
-            return;
-        }
-        level_change.push((pos, new_level));
-        let old_stage = StagedChunkEnum::level_to_stage(old_level);
-        let new_stage = StagedChunkEnum::level_to_stage(new_level);
-        if old_stage == new_stage {
-            return;
-        }
-        match change.entry(pos) {
-            Entry::Occupied(mut entry) => {
-                let i = entry.get_mut();
-                debug_assert_eq!(i.1, old_stage);
-                if i.0 == new_stage {
-                    entry.remove();
-                } else {
-                    i.1 = new_stage;
-                }
-            }
-            Entry::Vacant(entry) => {
-                entry.insert((old_stage, new_stage));
+    pub const FIXED_RADIUS: i32 = 1;
+
+    /// One pinned view. The actor owning this instance cannot extend or release it.
+    pub fn fixed_window(sender: Arc<LevelChannel>) -> Self {
+        let mut this = Self::new(sender);
+        for z in -Self::FIXED_RADIUS..=Self::FIXED_RADIUS {
+            for x in -Self::FIXED_RADIUS..=Self::FIXED_RADIUS {
+                this.add_ticket(ChunkPos::new(x, z), Self::FULL_CHUNK_LEVEL);
             }
         }
+        this.fixed = true;
+        this.send_change();
+        this
     }
 
     pub fn send_change(&mut self) {
-        // debug!("sending change");
-        // Stage changes can cancel out while their level writes stay, so check both.
-        if !self.change.is_empty() || !self.level_change.is_empty() {
-            let change = (take(&mut self.change), take(&mut self.level_change));
+        if !self.level_change.is_empty() {
+            let change = take(&mut self.level_change);
             if self.is_priority_dirty {
                 self.is_priority_dirty = false;
                 self.sender.set_both(change, self.high_priority.clone());
@@ -177,6 +156,9 @@ impl ChunkLoading {
     }
 
     pub fn add_force_ticket(&mut self, pos: ChunkPos) {
+        if self.fixed {
+            return;
+        }
         // debug!("add force ticket at {pos:?}");
         self.high_priority.push(pos);
         self.is_priority_dirty = true;
@@ -184,6 +166,9 @@ impl ChunkLoading {
     }
 
     pub fn remove_force_ticket(&mut self, pos: ChunkPos) {
+        if self.fixed {
+            return;
+        }
         // debug!("remove force ticket at {pos:?}");
         if let Some(index) = self.high_priority.iter().position(|x| *x == pos) {
             self.high_priority.remove(index);
@@ -193,6 +178,9 @@ impl ChunkLoading {
     }
 
     pub fn add_ticket(&mut self, pos: ChunkPos, level: i8) {
+        if self.fixed {
+            return;
+        }
         // debug!("add ticket at {pos:?} level {level}");
         debug_assert!(level < Self::MAX_LEVEL);
         match self.ticket.entry(pos) {
@@ -219,24 +207,12 @@ impl ChunkLoading {
                         let cur = *entry.get();
                         if cur > ring_level {
                             *entry.get_mut() = ring_level;
-                            Self::record_change(
-                                &mut self.change,
-                                &mut self.level_change,
-                                p,
-                                cur,
-                                ring_level,
-                            );
+                            self.level_change.push((p, ring_level));
                         }
                     }
                     Entry::Vacant(entry) => {
                         entry.insert(ring_level);
-                        Self::record_change(
-                            &mut self.change,
-                            &mut self.level_change,
-                            p,
-                            Self::MAX_LEVEL,
-                            ring_level,
-                        );
+                        self.level_change.push((p, ring_level));
                     }
                 }
             }
@@ -245,6 +221,9 @@ impl ChunkLoading {
     }
 
     pub fn remove_ticket(&mut self, pos: ChunkPos, level: i8) {
+        if self.fixed {
+            return;
+        }
         // debug!("remove ticket at {pos:?} level {level}");
         debug_assert!(level < Self::MAX_LEVEL);
         let Some(vec) = self.ticket.get_mut(&pos) else {
@@ -301,13 +280,7 @@ impl ChunkLoading {
                         } else {
                             self.pos_level.insert(p, new_level);
                         }
-                        Self::record_change(
-                            &mut self.change,
-                            &mut self.level_change,
-                            p,
-                            cur,
-                            new_level,
-                        );
+                        self.level_change.push((p, new_level));
                     }
                 }
             }
@@ -321,9 +294,9 @@ impl ChunkLoading {
 fn test() {
     let mut a = ChunkLoading::new(Arc::new(LevelChannel::new()));
 
-    a.add_ticket((0, 0).into(), 44);
-    a.add_ticket((0, 1).into(), 44);
-    a.remove_ticket((0, 0).into(), 44);
+    a.add_ticket((0, 0).into(), ChunkLoading::FULL_CHUNK_LEVEL);
+    a.add_ticket((0, 1).into(), ChunkLoading::FULL_CHUNK_LEVEL);
+    a.remove_ticket((0, 0).into(), ChunkLoading::FULL_CHUNK_LEVEL);
 
     a.add_ticket((0, 0).into(), 30);
     a.add_ticket((0, 10).into(), 25);
@@ -375,7 +348,7 @@ fn test() {
 }
 
 // The scheduler rebuilds the level map from the sent deltas, so every send must leave its
-// copy equal to `pos_level`, including levels that changed without a stage change.
+// copy equal to `pos_level`, including priority changes.
 #[test]
 fn level_deltas_rebuild_pos_level() {
     let channel = Arc::new(LevelChannel::new());
@@ -385,7 +358,7 @@ fn level_deltas_rebuild_pos_level() {
 
     let steps: [(bool, (i32, i32), i8); 8] = [
         (true, (0, 0), ChunkLoading::FULL_CHUNK_LEVEL),
-        // Also lowers levels near the center whose stage stays `Full`.
+        // Also lowers levels near the center.
         (true, (0, 0), 30),
         (true, (3, 2), ChunkLoading::FULL_CHUNK_LEVEL),
         (false, (0, 0), 30),
@@ -401,7 +374,7 @@ fn level_deltas_rebuild_pos_level() {
             loading.remove_ticket(pos.into(), level);
         }
         loading.send_change();
-        if let (Some((_, levels)), _) = channel.get() {
+        if let (Some(levels), _) = channel.get() {
             sends += 1;
             for (pos, level) in levels {
                 if level >= ChunkLoading::MAX_LEVEL {
@@ -417,19 +390,16 @@ fn level_deltas_rebuild_pos_level() {
     assert!(mirror.is_empty());
 }
 
-// Adding and removing a ticket in one batch cancels its stage changes, but its level writes
-// still have to be sent, or they pile up until the next stage change.
 #[test]
-fn canceled_stage_changes_still_send_levels() {
+fn canceled_tickets_still_send_levels() {
     let channel = Arc::new(LevelChannel::new());
     let mut loading = ChunkLoading::new(channel.clone());
     loading.add_ticket((0, 0).into(), ChunkLoading::FULL_CHUNK_LEVEL);
     loading.remove_ticket((0, 0).into(), ChunkLoading::FULL_CHUNK_LEVEL);
     loading.send_change();
-    let (Some((stages, levels)), _) = channel.get() else {
+    let (Some(levels), _) = channel.get() else {
         panic!("level writes were not sent");
     };
-    assert!(stages.is_empty());
     assert!(!levels.is_empty());
     assert!(loading.level_change.is_empty());
 }

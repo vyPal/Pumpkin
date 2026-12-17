@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 #[expect(clippy::type_complexity)]
 pub struct ChunkListener {
     single: Mutex<Vec<(ChunkPos, oneshot::Sender<SyncChunk>)>>,
+    unavailable: Mutex<super::HashSetType<ChunkPos>>,
     global: Mutex<Vec<Sender<(ChunkPos, Weak<crate::chunk::ChunkData>)>>>,
 }
 
@@ -19,20 +20,36 @@ impl Default for ChunkListener {
 
 impl ChunkListener {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             single: Mutex::new(Vec::new()),
+            unavailable: Mutex::new(super::HashSetType::default()),
             global: Mutex::new(Vec::new()),
         }
     }
 
     pub fn add_single_chunk_listener(&self, pos: ChunkPos) -> oneshot::Receiver<SyncChunk> {
         let (tx, rx) = oneshot::channel();
+        let unavailable = self.unavailable.lock().unwrap();
+        if unavailable.contains(&pos) {
+            return rx;
+        }
         self.single
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .push((pos, tx));
         rx
+    }
+
+    // Keep failed reads terminal while a ticket is held. A new ticket after
+    // unload may retry, but a missing chunk never enters the public map.
+    pub(super) fn fail(&self, pos: ChunkPos) {
+        self.unavailable.lock().unwrap().insert(pos);
+        self.single.lock().unwrap().retain(|(p, _)| *p != pos);
+    }
+
+    pub(super) fn forget(&self, pos: ChunkPos) {
+        self.unavailable.lock().unwrap().remove(&pos);
     }
 
     pub fn add_global_chunk_listener(&self) -> Receiver<(ChunkPos, Weak<crate::chunk::ChunkData>)> {

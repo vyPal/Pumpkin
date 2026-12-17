@@ -310,6 +310,9 @@ impl PlayerAdvancement {
     /// Registers active listeners for all incomplete criteria across all advancements.
     pub fn register_all_listeners(&mut self) {
         self.active_listeners.clear();
+        if !self.manager.enabled {
+            return;
+        }
         for node in &ADVANCEMENT_TREE.nodes_vector {
             self.register_listeners(node.value);
         }

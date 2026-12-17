@@ -127,7 +127,7 @@ pub struct LivingEntity {
     last_damage_type: std::sync::Mutex<Option<DamageType>>,
     /// Entity id of the last damage source's causing entity, 0 when it had none.
     last_damage_attacker: AtomicI32,
-    last_damage_stamp: std::sync::atomic::AtomicI64,
+    last_damage_stamp: portable_atomic::AtomicI64,
 
     /// The entity ID of the entity this living entity last attacked.
     pub last_attacking_id: AtomicI32,
@@ -549,7 +549,7 @@ impl LivingEntity {
             last_hurt_by_mob_timestamp: AtomicI32::new(0),
             last_damage_type: std::sync::Mutex::new(None),
             last_damage_attacker: AtomicI32::new(0),
-            last_damage_stamp: std::sync::atomic::AtomicI64::new(0),
+            last_damage_stamp: portable_atomic::AtomicI64::new(0),
             last_attacking_id: AtomicI32::new(0),
             last_attack_time: AtomicI32::new(0),
             combat_tracker: std::sync::Mutex::new(CombatTracker::new()),

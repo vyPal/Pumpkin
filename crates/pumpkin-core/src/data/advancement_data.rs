@@ -19,6 +19,7 @@ pub struct AdvancementManager {
 impl AdvancementManager {
     /// Creates a new instance of `AdvancementManager` using the player data path.
     pub fn new(player_data_path: impl Into<PathBuf>, enabled: bool, save_enabled: bool) -> Self {
+        let enabled = enabled && !cfg!(target_arch = "riscv32");
         let path = player_data_path.into().join("advancements");
         if !path.exists()
             && let Err(e) = create_dir_all(&path)

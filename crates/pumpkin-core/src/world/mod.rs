@@ -8,12 +8,11 @@ use pumpkin_data::poi_type::PoiType;
 use pumpkin_protocol::bedrock::client::item_registry::{CItemRegistry, ItemData};
 use pumpkin_protocol::bedrock::client::level_event::{CLevelEvent, LevelEvent};
 use pumpkin_protocol::bedrock::client::{
-    CBiomeDefinitionList, CJigsawStructureData, CVoxelShapes, block_actor_data::CBlockActorData,
+    CBiomeDefinitionList, CVoxelShapes, block_actor_data::CBlockActorData,
 };
 use pumpkin_protocol::bedrock::network_item::NetworkItemDescriptor;
 use pumpkin_protocol::codec::data_component::data_to_proto_sound;
-use pumpkin_world::generation::generator::WorldGenerator;
-use pumpkin_world::generation::proto_chunk::GenerationCache;
+
 use pumpkin_world::poi::{PoiStorage, SectionPos};
 use rayon::prelude::*;
 use std::sync::atomic::Ordering::Relaxed;
@@ -86,7 +85,7 @@ use pumpkin_data::dimension::Dimension;
 use pumpkin_data::entity::MobCategory;
 use pumpkin_data::fluid::FluidState;
 use pumpkin_data::game_rules::{GameRule, GameRuleValue};
-use pumpkin_data::noise_settings::NoiseSettings;
+
 use pumpkin_data::{
     Block, BlockStateId,
     entity::{EntityStatus, EntityType},
@@ -364,7 +363,7 @@ pub struct World {
     pub spawn_state: ArcSwap<SpawnState>,
     natural_spawn_chunk_cache: std::sync::Mutex<NaturalSpawnChunkCache>,
     pub active_chunks: RwLock<Arc<FxHashSet<Vector2<i32>>>>,
-    pub(crate) navigation_change_sequence: std::sync::atomic::AtomicU64,
+    pub(crate) navigation_change_sequence: portable_atomic::AtomicU64,
     /// Entities spawned by ticking entities, with their sequential order.
     tick_spawns: std::sync::Mutex<Vec<(u64, i32)>>,
     active_chunk_tracker: std::sync::Mutex<ActiveChunkTracker>,
@@ -413,21 +412,6 @@ impl World {
     pub fn is_flat(&self) -> bool {
         // Vanilla ServerLevel.isFlat uses the Overworld generator for every dimension.
         let overworld_id = Dimension::OVERWORLD.minecraft_name;
-        if let Some(server) = self.server.upgrade()
-            && let Some(overworld) = server
-                .worlds
-                .load()
-                .iter()
-                .find(|world| world.dimension.minecraft_name == overworld_id)
-        {
-            return matches!(
-                overworld.level.world_gen().as_ref(),
-                WorldGenerator::Flat(_)
-            );
-        }
-        if self.dimension.minecraft_name == overworld_id {
-            return matches!(self.level.world_gen().as_ref(), WorldGenerator::Flat(_));
-        }
         self.level_info
             .load()
             .world_gen_settings
@@ -450,6 +434,7 @@ impl World {
                     .unwrap_or(Block::AIR.default_state.id)
             })
             .await
+            .unwrap_or(Block::AIR.default_state.id)
     }
 
     pub async fn get_block_state_async(&self, position: &BlockPos) -> &'static BlockState {
@@ -473,6 +458,7 @@ impl World {
                     .get(height_map, x, z, self.min_y)
             })
             .await
+            .unwrap_or(self.min_y)
     }
 
     #[must_use]
@@ -484,7 +470,15 @@ impl World {
         server: Weak<Server>,
     ) -> Self {
         // TODO
-        let generation_settings = NoiseSettings::from_dimension(&dimension);
+        // Preserve the vanilla sea levels for weather and player packets.
+        let sea_level = if dimension == Dimension::OVERWORLD {
+            63
+        } else if dimension == Dimension::THE_NETHER {
+            32
+        } else {
+            0
+        };
+        let min_y = dimension.min_y;
         let level_time = LevelTime::for_dimension(&dimension, &level_info.load());
 
         // POI regions are loaded from disk when queried.
@@ -534,27 +528,24 @@ impl World {
 
         Self {
             uuid: Uuid::new_v4(),
-            level,
+            level: level.clone(),
             level_info,
             players: ArcSwap::new(Arc::new(Vec::new())),
             entities: ArcSwap::new(Arc::new(Vec::new())),
             entity_index: Arc::default(),
             island_schedule: std::sync::Mutex::default(),
             scoreboard: std::sync::Mutex::new(Scoreboard::default()),
-            worldborder: std::sync::Mutex::new(Worldborder::new(
-                0.0,
-                0.0,
-                5.999_996_8E7,
-                0,
-                5,
-                300,
-            )),
+            worldborder: std::sync::Mutex::new(if level.fixed_window {
+                Worldborder::new(8.0, 8.0, 48.0, 0, 2, 15)
+            } else {
+                Worldborder::new(0.0, 0.0, 5.999_996_8E7, 0, 5, 300)
+            }),
             level_time: std::sync::Mutex::new(level_time),
             dimension,
             weather: std::sync::Mutex::new(Weather::new()),
             block_registry,
-            sea_level: generation_settings.sea_level,
-            min_y: i32::from(generation_settings.shape.min_y),
+            sea_level,
+            min_y,
             synced_block_event_queue: std::sync::Mutex::new(Vec::new()),
             unsent_block_changes: std::sync::Mutex::new(HashMap::new()),
             portal_poi: std::sync::Mutex::new(portal_poi),
@@ -573,7 +564,7 @@ impl World {
             spawn_state: ArcSwap::new(Arc::new(SpawnState::empty())),
             natural_spawn_chunk_cache: std::sync::Mutex::new(NaturalSpawnChunkCache::default()),
             active_chunks: RwLock::new(Arc::default()),
-            navigation_change_sequence: std::sync::atomic::AtomicU64::new(0),
+            navigation_change_sequence: portable_atomic::AtomicU64::new(0),
             tick_spawns: std::sync::Mutex::new(Vec::new()),
             active_chunk_tracker: std::sync::Mutex::new(ActiveChunkTracker::default()),
             pending_forced_entity_chunks: std::sync::Mutex::new(FxHashSet::default()),
@@ -611,6 +602,9 @@ impl World {
                 .keys()
                 .copied(),
         );
+        if self.level.fixed_window {
+            forced_chunks.retain(|p| self.level.terrain_allowed(*p));
+        }
         let mut tracker = self
             .active_chunk_tracker
             .lock()
@@ -635,9 +629,18 @@ impl World {
             current_players.insert(id);
             tracker.update_player(
                 id,
-                ActivePlayerArea {
-                    center: player.get_entity().chunk_pos.load(),
-                    simulation_distance: sim_dist,
+                if self.level.fixed_window {
+                    // Simulate all nine playable chunks, including at the opposite
+                    // corner of the border. Everything beyond it is packet-only.
+                    ActivePlayerArea {
+                        center: Vector2::new(0, 0),
+                        simulation_distance: 1,
+                    }
+                } else {
+                    ActivePlayerArea {
+                        center: player.get_entity().chunk_pos.load(),
+                        simulation_distance: sim_dist,
+                    }
                 },
                 Arc::make_mut(&mut active_chunks),
                 &mut newly_active,
@@ -788,6 +791,14 @@ impl World {
     }
 
     fn count_natural_spawn_chunks(&self, player_chunks: impl Iterator<Item = Vector2<i32>>) -> i32 {
+        // The usual radius-eight area would budget mobs for 289 chunks.
+        if self.level.fixed_window {
+            return if player_chunks.into_iter().next().is_some() {
+                9
+            } else {
+                0
+            };
+        }
         self.natural_spawn_chunk_cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2036,6 +2047,7 @@ impl World {
             player.process_inbound_packets();
         });
         let packet_elapsed = t_packets.elapsed();
+        let environment = std::time::Instant::now();
         self.update_active_chunks();
         self.tick_environment();
         {
@@ -2067,7 +2079,10 @@ impl World {
         // Vanilla `ThreadedLevelLightEngine` drains on the light thread between ticks, so
         // random ticks and precipitation read light from the last tick's changes. One
         // tick-thread slice here; leftover lighting can lag a few ticks behind the blocks.
+        let environment_elapsed = environment.elapsed();
+        let lighting = std::time::Instant::now();
         self.level.light_engine.drain_queued(&self.level);
+        let lighting_elapsed = lighting.elapsed();
         let t_chunks = std::time::Instant::now();
         self.tick_chunks();
         let chunk_elapsed = t_chunks.elapsed();
@@ -2305,12 +2320,14 @@ impl World {
         }
         self.order_tick_spawns();
         let entity_elapsed = t_entities.elapsed();
+        let tracking = std::time::Instant::now();
 
         // Like vanilla `sendChanges`: before the next tick's packets
         for player in players.iter() {
             player.send_velocity_changes();
         }
         self.entity_tracker.update_all(self);
+        let tracking_elapsed = tracking.elapsed();
 
         let mut block_entities: Vec<Arc<dyn BlockEntity>> = Vec::new();
         if self.block_entities.len() < active_chunks.len() {
@@ -2352,6 +2369,16 @@ impl World {
             dragon_fight::DragonFight::tick(fight_mutex, self);
         }
 
+        server.s31.world([
+            packet_elapsed,
+            environment_elapsed,
+            lighting_elapsed,
+            chunk_elapsed,
+            player_elapsed,
+            entity_elapsed,
+            tracking_elapsed,
+            block_entity_elapsed,
+        ]);
         let total_elapsed = start.elapsed();
         if total_elapsed.as_millis() > 50 {
             debug!(
@@ -2781,6 +2808,11 @@ impl World {
             }
 
             spawning_chunks.shuffle(&mut rng());
+            if self.level.fixed_window {
+                // Spread natural spawn attempts across ticks, retaining the
+                // normal category limits and group spawning for the chosen chunk.
+                spawning_chunks.truncate(1);
+            }
 
             for (pos, chunk) in spawning_chunks {
                 self.tick_spawning_chunk(pos, &chunk, &spawn_list, &spawn_state);
@@ -3984,7 +4016,6 @@ impl World {
                 owner_id: String::new(),
             },
         };
-        client.send_packet(&CJigsawStructureData).await;
         client.send_packet(&CVoxelShapes).await;
         if let Ok(data) = client.serialize_packet(&start_game) {
             client.send_game_packet(data).await;
@@ -4297,7 +4328,6 @@ impl World {
             self.broadcast_system_message(&event.join_message, false);
             info!("{}", event.join_message.to_pretty_console());
         }
-        server.notify_update_if_op(player);
     }
 
     #[expect(clippy::too_many_lines)]
@@ -5439,6 +5469,9 @@ impl World {
     /// Requests and activates an entity chunk asynchronously so restored raids do not wait
     /// on player view-distance requests (and never re-enter `raids_tick_lock` synchronously).
     pub(crate) fn request_raid_entity_chunk(self: &Arc<Self>, pos: Vector2<i32>) {
+        if !self.level.terrain_allowed(pos) {
+            return;
+        }
         if self
             .level
             .get_entity_chunk_sync(&pos)
@@ -5982,10 +6015,17 @@ impl World {
         };
         let center_chunk = player.get_entity().chunk_pos.load();
         let epoch = player.chunk_send_epoch.load(Ordering::Relaxed);
-        let chunk = self
+        let Some(chunk) = self
             .level
             .get_or_fetch_chunk(center_chunk, std::clone::Clone::clone)
-            .await;
+            .await
+        else {
+            player.kick(
+                crate::net::DisconnectReason::UnrecoverableError,
+                &TextComponent::text("Outside the pre-generated world"),
+            );
+            return;
+        };
         // A cancelled or deferred center send keeps the chunk pending. The batch path
         // fires `ChunkSend` again and parks the chunk for a later retry if cancelled there.
         if java_client
@@ -7495,7 +7535,9 @@ impl World {
     }
     #[must_use]
     pub fn is_in_build_limit(&self, dest: BlockPos) -> bool {
-        self.is_in_height_limit(dest.0.y) && Self::is_valid_horizontally(dest)
+        self.is_in_height_limit(dest.0.y)
+            && Self::is_valid_horizontally(dest)
+            && self.level.terrain_allowed(dest.chunk_position())
     }
     #[must_use]
     pub fn is_in_height_limit(&self, y: i32) -> bool {
@@ -7560,9 +7602,13 @@ impl World {
             .filter_map(|name| pumpkin_data::structures::StructureKeys::from_name(name))
             .collect();
         self.level
-            .world_gen
-            .load()
-            .has_structure_piece_at(pos, &wanted)
+            .with_structure_spawn_bounds(&pos, |bounds| {
+                bounds.iter().any(|entry| {
+                    wanted.contains(&entry.structure)
+                        && entry.pieces.iter().any(|piece| piece.contains_pos(&pos.0))
+                })
+            })
+            .unwrap_or(false)
     }
 
     /// A random living player in this world.
@@ -9340,16 +9386,6 @@ impl WorldPortalExt for WorldPortal {
         rotation: Rotation,
     ) -> &'static BlockState {
         self.0.block_registry.rotate(block, state_id, rotation)
-    }
-
-    fn spawn_mobs_for_chunk_generation(
-        &self,
-        cache: &mut dyn GenerationCache,
-        biome: &'static Biome,
-        chunk_x: i32,
-        chunk_z: i32,
-    ) {
-        natural_spawner::spawn_mobs_for_chunk_generation(&self.0, cache, biome, chunk_x, chunk_z);
     }
 
     fn spawn_structure_entities(&self, entities: Vec<(NbtCompound, &'static Biome, bool)>) {

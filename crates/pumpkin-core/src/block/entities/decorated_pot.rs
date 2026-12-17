@@ -1,6 +1,7 @@
 use super::BlockEntity;
 use crate::world::World;
 use crate::world::loot::{LootContextParameters, generate_loot_from_handle, place_items_in_slots};
+use portable_atomic::AtomicI64;
 use pumpkin_data::data_component_impl::{
     ContainerImpl, ContainerLootImpl, DataComponentImpl, PotDecorationsImpl,
 };
@@ -10,7 +11,7 @@ use pumpkin_nbt::compound::NbtCompound;
 use pumpkin_nbt::tag::NbtTag;
 use pumpkin_util::math::position::BlockPos;
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub struct DecoratedPotBlockEntity {

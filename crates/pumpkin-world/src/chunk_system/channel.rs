@@ -1,17 +1,12 @@
-use super::{ChunkPos, HashMapType};
-use crate::chunk_system::chunk_state::StagedChunkEnum;
+use super::ChunkPos;
 use crate::level::Level;
-use std::collections::hash_map::Entry;
+
 use std::mem::swap;
 use std::sync::atomic::Ordering::SeqCst;
 use std::sync::{Arc, Condvar, Mutex};
 
-/// Stage changes per chunk, and the levels written since the previous send in order, with
-/// `ChunkLoading::MAX_LEVEL` for chunks that no longer have a level.
-pub type LevelChange = (
-    HashMapType<ChunkPos, (StagedChunkEnum, StagedChunkEnum)>,
-    Vec<(ChunkPos, i8)>,
-);
+/// Ordered ticket updates. MAX_LEVEL removes a chunk.
+pub type LevelChange = Vec<(ChunkPos, i8)>;
 
 pub struct LevelChannel {
     pub value: Mutex<(Option<LevelChange>, Option<Vec<ChunkPos>>)>,
@@ -40,24 +35,7 @@ impl LevelChannel {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         value.1 = Some(pos);
         if let Some(old) = &mut value.0 {
-            for (pos, change) in new_value.0 {
-                match old.0.entry(pos) {
-                    Entry::Occupied(mut entry) => {
-                        let tmp = entry.get_mut();
-                        debug_assert_eq!(tmp.1, change.0);
-                        if tmp.0 == change.1 {
-                            entry.remove();
-                        } else {
-                            tmp.1 = change.1;
-                        }
-                    }
-                    Entry::Vacant(entry) => {
-                        debug_assert_ne!(change.0, change.1);
-                        entry.insert(change);
-                    }
-                }
-            }
-            old.1.extend(new_value.1);
+            old.extend(new_value);
         } else {
             value.0 = Some(new_value);
         }
@@ -70,24 +48,7 @@ impl LevelChannel {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(old) = &mut value.0 {
-            for (pos, change) in new_value.0 {
-                match old.0.entry(pos) {
-                    Entry::Occupied(mut entry) => {
-                        let tmp = entry.get_mut();
-                        debug_assert_eq!(tmp.1, change.0);
-                        if tmp.0 == change.1 {
-                            entry.remove();
-                        } else {
-                            tmp.1 = change.1;
-                        }
-                    }
-                    Entry::Vacant(entry) => {
-                        debug_assert_ne!(change.0, change.1);
-                        entry.insert(change);
-                    }
-                }
-            }
-            old.1.extend(new_value.1);
+            old.extend(new_value);
         } else {
             value.0 = Some(new_value);
         }

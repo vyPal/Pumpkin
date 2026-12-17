@@ -110,6 +110,7 @@ impl Pile {
                 (spawn_y, block_at(spawn_y - 1))
             })
             .await
+            .unwrap_or((max_height + 1, None))
     }
 
     /// Vanilla `Position.isSafe`.

@@ -88,7 +88,7 @@ impl PendingConnection {
                 signature,
             } => self.accept_key_exchange(client_key, signature, &profile_name),
         };
-        let (stream_keys, server_hash) = match accepted {
+        let (stream_keys, _server_hash) = match accepted {
             Ok(accepted) => accepted,
             Err(error) => {
                 debug!(
@@ -112,29 +112,6 @@ impl PendingConnection {
         if !confirms_options && let Err(error) = self.set_encryption(&stream_keys).await {
             self.kick(TextComponent::text(error.to_string())).await;
             return Some(PacketHandlerResult::Stop);
-        }
-
-        if server.advanced_config.networking.java.online_mode {
-            match self.authenticate(server, &server_hash, &profile_name).await {
-                Ok(new_profile) => self.gameprofile = Some(new_profile),
-                Err(error) => {
-                    self.kick(match error {
-                        AuthError::FailedResponse => TextComponent::translate_cross(
-                            translation::java::MULTIPLAYER_DISCONNECT_AUTHSERVERS_DOWN,
-                            translation::bedrock::DISCONNECT_LOGINFAILEDINFO_SERVERSUNAVAILABLE,
-                            [],
-                        ),
-                        AuthError::UnverifiedUsername => TextComponent::translate_cross(
-                            translation::java::MULTIPLAYER_DISCONNECT_UNVERIFIED_USERNAME,
-                            translation::bedrock::DISCONNECT_LOGINFAILEDINFO_INVALIDSESSION,
-                            [],
-                        ),
-                        e => TextComponent::text(e.to_string()),
-                    })
-                    .await;
-                    return Some(PacketHandlerResult::Stop);
-                }
-            }
         }
 
         if !confirms_options {
@@ -262,61 +239,5 @@ impl PendingConnection {
             ));
         }
         None
-    }
-
-    /// Verifies the client with the session server and validates its profile.
-    async fn authenticate(
-        &self,
-        server: &Server,
-        hash: &str,
-        username: &str,
-    ) -> Result<GameProfile, AuthError> {
-        let ip = self.address.ip();
-        let mut profile = authentication::authenticate(
-            username,
-            hash,
-            &ip,
-            &server.advanced_config.networking.java.authentication,
-        )
-        .await?;
-
-        if let Some(actions) = &profile.profile_actions {
-            if server
-                .advanced_config
-                .networking
-                .java
-                .authentication
-                .player_profile
-                .allow_banned_players
-            {
-                for allowed in &server
-                    .advanced_config
-                    .networking
-                    .java
-                    .authentication
-                    .player_profile
-                    .allowed_actions
-                {
-                    if !actions.contains(allowed) {
-                        return Err(AuthError::DisallowedAction);
-                    }
-                }
-                if !actions.is_empty() {
-                    return Err(AuthError::Banned);
-                }
-            } else if !actions.is_empty() {
-                return Err(AuthError::Banned);
-            }
-        }
-        authentication::retain_valid_textures(
-            &mut profile,
-            &server
-                .advanced_config
-                .networking
-                .java
-                .authentication
-                .textures,
-        );
-        Ok(profile)
     }
 }

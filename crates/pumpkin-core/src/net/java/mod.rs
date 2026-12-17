@@ -1292,12 +1292,8 @@ impl JavaClient {
                     &SSetJigsawBlock::read(&mut payload, &version)?,
                 );
             }
-            id if id == SJigsawGenerate::to_id(version) => {
-                self.handle_jigsaw_generate(
-                    player,
-                    &SJigsawGenerate::read(&mut payload, &version)?,
-                );
-            }
+            // Jigsaw editing remains available, procedural expansion does not.
+            id if id == SJigsawGenerate::to_id(version) => {}
             id if id == SPlayerCommand::to_id(version) => {
                 self.handle_player_command(
                     player,

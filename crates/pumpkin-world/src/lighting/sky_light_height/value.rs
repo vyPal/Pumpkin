@@ -1,7 +1,6 @@
 //! Packed 24-bit cut height: hex Y, flags, spread. Migration is storage only.
 
 use super::{DECODE_SAFETY_MARGIN, SPREAD_SCALES, SkyLightTier};
-use crate::ProtoChunk;
 use crate::chunk::palette::BlockPalette;
 use crate::chunk::{ChunkData, ChunkHeightmapType};
 use crate::lighting::occlusion;
@@ -325,52 +324,6 @@ impl SkyLightHeight {
         }
 
         encoded
-    }
-
-    /// Like [`Self::column_opaque_ceiling`], but on a not yet finished
-    /// `ProtoChunk`
-    fn proto_column_opaque_ceiling(
-        proto: &ProtoChunk,
-        local_x: i32,
-        local_z: i32,
-        from_y: i32,
-    ) -> i32 {
-        let min_y = i32::from(proto.bottom_y());
-        let top_y = from_y.min(min_y + i32::from(proto.height()) - 1);
-        occlusion::sky_ceiling(top_y, min_y, |y| {
-            proto.get_block_state_raw(local_x, y - min_y, local_z)
-        })
-    }
-
-    /// Worldgen variant of [`Self::compute_from_chunk`].
-    ///
-    /// Must run after carvers and features (stage `Lighting`), so that holes and
-    /// ravines already carved into the terrain also land in the quadrant flags.
-    /// Source is the `WorldSurface` heightmap of the `ProtoChunk`
-    #[must_use]
-    pub fn compute_from_proto(proto: &ProtoChunk) -> Self {
-        let min_y = i32::from(proto.bottom_y());
-        let mut q_min = [i32::MAX; 4];
-        let mut q_max = [i32::MIN; 4];
-
-        for local_z in 0..16i32 {
-            for local_x in 0..16i32 {
-                // `top_block_height_exclusive` is exclusive, the top block sits one below it.
-                let surface = proto.top_block_height_exclusive(local_x, local_z) - 1;
-                let ceiling = Self::proto_column_opaque_ceiling(proto, local_x, local_z, surface);
-                let quadrant = Self::quadrant_index(local_x as usize, local_z as usize);
-                q_min[quadrant] = q_min[quadrant].min(ceiling);
-                q_max[quadrant] = q_max[quadrant].max(ceiling);
-            }
-        }
-
-        let computed = Self::solve(&q_min, &q_max, min_y, i32::from(proto.height()));
-        // raw() == 0 is the "not cached" sentinel and must never be persisted.
-        if computed.raw() == 0 {
-            computed.with_hex_approx_bumped(1)
-        } else {
-            computed
-        }
     }
 
     /// Highest light-blocking block in one chunk-local column, starting from its

@@ -1,7 +1,6 @@
 //! tests for the sky light cut height.
 
 use super::{SPREAD_SCALES, SkyLightHeight, SkyLightHeightMigration, SkyLightTier};
-use crate::ProtoChunk;
 use crate::chunk::format::anvil::SingleChunkDataSerializer;
 use crate::chunk::{ChunkData, ChunkSections};
 use crate::lighting::occlusion::face_occludes;
@@ -19,7 +18,6 @@ const MIN_Y: i32 = -64;
 const HEIGHT: i32 = SECTIONS as i32 * 16;
 
 /// One test terrain, described once and built twice: as a `ChunkData` for the runtime path
-/// and as a `ProtoChunk` for the worldgen path.
 struct Shape {
     name: &'static str,
     /// Top of the solid crust per column, or `None` for a chunk with no blocks at all.
@@ -677,127 +675,5 @@ fn the_cut_height_survives_a_round_trip_beside_other_custom_data() {
         reloaded.get_custom_data("my_plugin", "counter"),
         Some(NbtTag::Int(7)),
         "persisting the cut height displaced other custom data"
-    );
-}
-
-/// Worldgen
-fn build_proto(shape: &Shape) -> ProtoChunk {
-    use crate::generation::generator::{GeneratorInit, VanillaGenerator, WorldGenerator};
-    use pumpkin_data::dimension::Dimension;
-    use pumpkin_util::world_seed::Seed;
-
-    let world_gen = WorldGenerator::Noise(Box::new(VanillaGenerator::new(
-        Seed(42),
-        Dimension::OVERWORLD,
-    )));
-    let mut proto = ProtoChunk::new(0, 0, &world_gen);
-
-    if let Some(top) = shape.top {
-        for x in 0..16i32 {
-            for z in 0..16i32 {
-                let column_top = top(x, z);
-                for y in (column_top - 5)..=column_top {
-                    proto.set_block_state(x, y, z, Block::STONE.default_state);
-                }
-            }
-        }
-    }
-    if let Some((x, z, top)) = shape.tower {
-        for y in 61..=top {
-            proto.set_block_state(x as i32, y, z as i32, Block::STONE.default_state);
-        }
-    }
-    if let Some(y) = shape.glass_roof {
-        for x in 0..16i32 {
-            for z in 0..16i32 {
-                proto.set_block_state(x, y, z, Block::GLASS.default_state);
-            }
-        }
-    }
-    if let Some((x, z)) = shape.shaft {
-        for y in MIN_Y..=200 {
-            proto.set_block_state(x as i32, y, z as i32, Block::AIR.default_state);
-        }
-    }
-
-    proto
-}
-
-/// Worldgen derives the value from the `ProtoChunk` heightmap, the runtime from the
-/// finished chunk. They have to agree on every shape, otherwise a chunk starts life with
-/// a different band than it would recompute, and the difference surfaces much later as
-/// wrong light.
-#[test]
-fn worldgen_and_runtime_derive_the_same_value() {
-    for shape in SHAPES {
-        // A generated chunk is never blockless; that shape exists for the runtime only.
-        if shape.top.is_none() {
-            continue;
-        }
-        let from_proto = SkyLightHeight::compute_from_proto(&build_proto(shape));
-        let from_chunk = SkyLightHeight::compute_from_chunk(&build_chunk(shape));
-
-        assert_eq!(
-            from_proto.decode(MIN_Y, HEIGHT),
-            from_chunk.decode(MIN_Y, HEIGHT),
-            "{}: worldgen and runtime disagree about the cut",
-            shape.name
-        );
-        assert_eq!(
-            from_proto.spread(),
-            from_chunk.spread(),
-            "{}: worldgen and runtime chose different bands",
-            shape.name
-        );
-        for x in 0..16 {
-            for z in 0..16 {
-                assert_eq!(
-                    from_proto.quadrant_uses_limit(x, z),
-                    from_chunk.quadrant_uses_limit(x, z),
-                    "{}: worldgen and runtime disagree about quadrant ({x}, {z})",
-                    shape.name
-                );
-            }
-        }
-    }
-}
-
-/// The generated value has to reach the level chunk, so the first sky light access in the
-/// running world finds it instead of deriving it again, and the upgrade must not drop
-/// the rest of the chunk's custom data on the way. Unlike the cut height, plugin data is
-/// the only copy.
-#[test]
-fn the_worldgen_value_reaches_the_level_chunk_with_the_rest_of_the_custom_data() {
-    use crate::chunk_system::chunk_state::Chunk;
-    use pumpkin_config::lighting::LightingEngineConfig;
-    use pumpkin_data::dimension::Dimension;
-
-    let mut proto = build_proto(&SHAPES[0]);
-    proto.sky_light_height = SkyLightHeight::encode(60, MIN_Y, HEIGHT).raw();
-    proto.custom_data.put("my_plugin", {
-        let mut namespace = pumpkin_nbt::compound::NbtCompound::new();
-        namespace.put("counter", NbtTag::Int(7));
-        NbtTag::Compound(namespace)
-    });
-
-    let mut chunk = Chunk::Proto(Box::new(proto));
-    chunk.upgrade_to_level_chunk(&Dimension::OVERWORLD, &LightingEngineConfig::Default);
-    let Chunk::Level(level) = chunk else {
-        panic!("upgrade did not produce a level chunk");
-    };
-
-    assert_eq!(
-        level.sky_light_height_cache.load(Ordering::Relaxed),
-        SkyLightHeight::encode(60, MIN_Y, HEIGHT).raw(),
-        "the generated cut height was dropped during the upgrade"
-    );
-    assert!(
-        SkyLightHeightMigration::fast_load_flag(&level),
-        "the generated cut height was not persisted"
-    );
-    assert_eq!(
-        level.get_custom_data("my_plugin", "counter"),
-        Some(NbtTag::Int(7)),
-        "plugin data was erased by the upgrade"
     );
 }

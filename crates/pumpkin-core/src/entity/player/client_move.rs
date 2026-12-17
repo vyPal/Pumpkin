@@ -228,7 +228,12 @@ impl Player {
             )
         });
 
-        if self.is_movement_locked.load(Ordering::Relaxed) {
+        if self.is_movement_locked.load(Ordering::Relaxed)
+            || target.is_some_and(|p| {
+                (!(-16.0..32.0).contains(&p.x) || !(-16.0..32.0).contains(&p.z))
+                    && self.world().level.fixed_window
+            })
+        {
             self.apply_and_broadcast_look(requested);
             self.reject_client_move();
             return ClientMoveOutcome::Rejected;

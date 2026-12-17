@@ -1,7 +1,5 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicI64, Ordering},
-};
+use portable_atomic::AtomicI64;
+use std::sync::{Arc, Mutex, atomic::Ordering};
 
 use pumpkin_data::{
     damage::DamageType,

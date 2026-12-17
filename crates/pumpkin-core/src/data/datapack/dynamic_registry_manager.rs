@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use pumpkin_data::packet::CURRENT_MC_VERSION;
 use pumpkin_data::registry::{Registry, RegistryEntryData};
@@ -96,9 +96,9 @@ impl DynamicRegistry {
 /// Provides fast bidirectional lookup between resource IDs and raw network IDs.
 #[derive(Debug)]
 pub struct DynamicRegistryManager {
-    registries: RwLock<HashMap<String, DynamicRegistry>>,
+    registries: RwLock<HashMap<String, Arc<DynamicRegistry>>>,
     synced_order: RwLock<Vec<String>>,
-    base_registries: HashMap<String, DynamicRegistry>,
+    base_registries: HashMap<String, Arc<DynamicRegistry>>,
     base_synced_order: Vec<String>,
 }
 
@@ -122,7 +122,7 @@ impl DynamicRegistryManager {
                 format!("minecraft:{}", reg.registry_id)
             };
             let dyn_reg = DynamicRegistry::new(reg_id.clone(), reg.registry_entries);
-            registries.insert(reg_id.clone(), dyn_reg);
+            registries.insert(reg_id.clone(), Arc::new(dyn_reg));
             synced_order.push(reg_id);
         }
 
@@ -165,7 +165,7 @@ impl DynamicRegistryManager {
                     &existing.entries,
                     custom_entries,
                 );
-                *existing = DynamicRegistry::new(reg_id.clone(), merged);
+                *existing = Arc::new(DynamicRegistry::new(reg_id.clone(), merged));
             } else {
                 let mut entries: Vec<RegistryEntryData> = custom_entries
                     .values()
@@ -176,16 +176,16 @@ impl DynamicRegistryManager {
                     .collect();
                 entries.sort_by(|a, b| a.entry_id.cmp(&b.entry_id));
                 let dyn_reg = DynamicRegistry::new(reg_id.clone(), entries);
-                reg_guard.insert(reg_id.clone(), dyn_reg);
+                reg_guard.insert(reg_id.clone(), Arc::new(dyn_reg));
                 order_guard.push(reg_id);
             }
         }
     }
 
     fn find_registry<'a>(
-        reg_guard: &'a HashMap<String, DynamicRegistry>,
+        reg_guard: &'a HashMap<String, Arc<DynamicRegistry>>,
         registry_id: &str,
-    ) -> Option<&'a DynamicRegistry> {
+    ) -> Option<&'a Arc<DynamicRegistry>> {
         if let Some(reg) = reg_guard.get(registry_id) {
             return Some(reg);
         }
@@ -255,27 +255,31 @@ impl DynamicRegistryManager {
         })
     }
 
-    #[must_use]
-    pub fn get_synced_registries(&self) -> Vec<Registry> {
-        let order_guard = self
-            .synced_order
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let reg_guard = self
+    /// Snapshot registry handles so no lock or deep copy survives a network await.
+    pub fn synced_snapshot(&self) -> Vec<Arc<DynamicRegistry>> {
+        let regs = self
             .registries
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let order = self
+            .synced_order
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        order
+            .iter()
+            .filter_map(|id| regs.get(id).cloned())
+            .collect()
+    }
 
-        let mut result = Vec::with_capacity(order_guard.len());
-        for id in order_guard.iter() {
-            if let Some(dyn_reg) = reg_guard.get(id) {
-                result.push(Registry {
-                    registry_id: dyn_reg.registry_id.clone(),
-                    registry_entries: dyn_reg.entries.clone(),
-                });
-            }
-        }
-        result
+    #[must_use]
+    pub fn get_synced_registries(&self) -> Vec<Registry> {
+        self.synced_snapshot()
+            .into_iter()
+            .map(|reg| Registry {
+                registry_id: reg.registry_id.clone(),
+                registry_entries: reg.entries.clone(),
+            })
+            .collect()
     }
 }
 

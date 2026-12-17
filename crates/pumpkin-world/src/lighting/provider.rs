@@ -1,7 +1,6 @@
 //! What the two light layers share: the per-layer storage and propagation rule, and the
 //! light arithmetic both engines use.
 
-use crate::ProtoChunk;
 use crate::chunk::ChunkLight;
 use crate::chunk::format::LightContainer;
 use crate::lighting::occlusion;
@@ -51,35 +50,11 @@ pub const fn sky_descended(level: u8, opacity: u8) -> u8 {
 }
 
 pub trait LightProvider {
-    fn proto_sections(chunk: &ProtoChunk) -> &[LightContainer];
-    fn proto_sections_mut(chunk: &mut ProtoChunk) -> &mut [LightContainer];
+    const MISSING: u8;
     fn level_sections_mut(light: &mut ChunkLight) -> &mut [LightContainer];
-    /// Missing proto section.
-    const PROTO_MISSING: u8;
     fn propagate_level(current_level: u8, opacity: u8, dir: BlockDirection) -> u8;
     /// Vanilla `maxPossibleNewToLevel`: opacity 0, skip the block read.
     fn max_possible(current_level: u8, dir: BlockDirection) -> u8;
-
-    /// Light of one proto cell, [`Self::PROTO_MISSING`] where the section is absent.
-    #[inline]
-    #[must_use]
-    fn get_light_proto(
-        chunk: &ProtoChunk,
-        section_idx: usize,
-        lx: usize,
-        ly: usize,
-        lz: usize,
-    ) -> u8 {
-        light_in(
-            Self::proto_sections(chunk),
-            section_idx,
-            lx,
-            ly,
-            lz,
-            Self::PROTO_MISSING,
-        )
-    }
-
     /// Vanilla `propagateIncrease` for one neighbour: the level `incoming` light raises a cell
     /// holding `stored` to, or `None` when the cell keeps its light. `state` is only read
     /// when the light could rise at all.
@@ -103,34 +78,13 @@ pub trait LightProvider {
     }
 }
 
-/// Light of one cell, with the layer's default where the section is absent.
-#[inline]
-pub(super) fn light_in(
-    sections: &[LightContainer],
-    idx: usize,
-    lx: usize,
-    ly: usize,
-    lz: usize,
-    missing: u8,
-) -> u8 {
-    sections.get(idx).map_or(missing, |s| s.get(lx, ly, lz))
-}
-
 pub struct BlockLightProvider;
 impl LightProvider for BlockLightProvider {
-    #[inline]
-    fn proto_sections(chunk: &ProtoChunk) -> &[LightContainer] {
-        &chunk.light.block_light
-    }
-    #[inline]
-    fn proto_sections_mut(chunk: &mut ProtoChunk) -> &mut [LightContainer] {
-        &mut chunk.light.block_light
-    }
+    const MISSING: u8 = 0;
     #[inline]
     fn level_sections_mut(light: &mut ChunkLight) -> &mut [LightContainer] {
         &mut light.block_light
     }
-    const PROTO_MISSING: u8 = 0;
     #[inline]
     fn propagate_level(current_level: u8, opacity: u8, _dir: BlockDirection) -> u8 {
         decayed(current_level, opacity)
@@ -143,20 +97,11 @@ impl LightProvider for BlockLightProvider {
 
 pub struct SkyLightProvider;
 impl LightProvider for SkyLightProvider {
-    #[inline]
-    fn proto_sections(chunk: &ProtoChunk) -> &[LightContainer] {
-        &chunk.light.sky_light
-    }
-    #[inline]
-    fn proto_sections_mut(chunk: &mut ProtoChunk) -> &mut [LightContainer] {
-        &mut chunk.light.sky_light
-    }
+    const MISSING: u8 = 15;
     #[inline]
     fn level_sections_mut(light: &mut ChunkLight) -> &mut [LightContainer] {
         &mut light.sky_light
     }
-    /// Unsized proto sky = open sky.
-    const PROTO_MISSING: u8 = 15;
     #[inline]
     fn propagate_level(current_level: u8, opacity: u8, dir: BlockDirection) -> u8 {
         if dir == BlockDirection::Down {

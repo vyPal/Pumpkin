@@ -1,7 +1,5 @@
-use crate::chunk_system::{ChunkListener, ChunkLoading, GenerationSchedule, LevelChannel};
-use crate::generation::generator::WorldGenerator;
+use crate::chunk_system::{ChunkListener, ChunkLoading, ChunkSchedule, LevelChannel};
 use crate::lighting::DynamicLightEngine;
-use crate::world_info::{Generator, data_files::read_world_gen_settings};
 use crate::{
     chunk::{
         ChunkData, ChunkEntityData, ChunkReadingError,
@@ -11,13 +9,13 @@ use crate::{
         },
         palette::has_random_ticking_fluid,
     },
-    generation::get_world_gen_with_all_settings,
     tick::{OrderedTick, ScheduledTick, TickPriority, order},
     world::WorldPortalExt,
 };
 use arc_swap::ArcSwap;
 use crossbeam::queue::SegQueue;
 use dashmap::{DashMap, Entry};
+use portable_atomic::AtomicU64;
 use pumpkin_config::{chunk::ChunkConfig, lighting::LightingEngineConfig, world::LevelConfig};
 use pumpkin_data::biome::Biome;
 use pumpkin_data::dimension::Dimension;
@@ -29,7 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::Duration;
 use std::{
     path::PathBuf,
-    sync::atomic::{AtomicBool, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, Ordering},
     thread,
 };
 use tokio::time::timeout;
@@ -71,9 +69,6 @@ pub type EntitySaver = LevelFileIO<ChunkEntityData>;
 ///
 /// - **Chunk Loading:** Efficiently loads chunks from disk.
 /// - **Chunk Caching:** Stores accessed chunks in memory for faster access.
-/// - **Chunk Generation:** Generates new chunks on-demand using a specified `WorldGenerator`.
-///
-/// For more details on world generation, refer to the `WorldGenerator` module.
 pub struct Level {
     pub seed: Seed,
     pub world_portal: ArcSwap<Option<Arc<dyn WorldPortalExt>>>,
@@ -90,6 +85,7 @@ pub struct Level {
     pub(crate) loaded_chunk_changes: Arc<SegQueue<LoadedChunkChange>>,
     loaded_entity_chunks: Arc<DashMap<Vector2<i32>, SyncEntityChunk, FxBuildHasher>>,
     pub chunks_with_scheduled_ticks: Arc<dashmap::DashSet<Vector2<i32>>>,
+    pub fixed_window: bool,
     pub chunk_loading: Mutex<ChunkLoading>,
 
     chunk_watchers: Arc<DashMap<Vector2<i32>, usize>>,
@@ -97,7 +93,7 @@ pub struct Level {
     pub chunk_saver: Arc<ChunkSaver>,
     entity_saver: Arc<EntitySaver>,
 
-    pub world_gen: ArcSwap<WorldGenerator>,
+    pub dimension: Dimension,
 
     /// Handles runtime lighting updates
     pub light_engine: DynamicLightEngine,
@@ -154,24 +150,7 @@ impl Level {
         seed: i64,
         dimension: Dimension,
     ) -> Arc<Self> {
-        let settings = read_world_gen_settings(&root_folder);
-        let generator = settings
-            .as_ref()
-            .and_then(|settings| settings.dimensions.get(dimension.minecraft_name))
-            .map(|settings| &settings.generator);
-        Self::from_root_folder_with_generator(level_config, root_folder, seed, dimension, generator)
-    }
-
-    /// Opens a level with the generator selected by the caller.
-    #[must_use]
-    #[expect(clippy::too_many_lines)]
-    pub fn from_root_folder_with_generator(
-        level_config: &LevelConfig,
-        root_folder: PathBuf,
-        seed: i64,
-        dimension: Dimension,
-        generator: Option<&Generator>,
-    ) -> Arc<Self> {
+        let seed = Seed(seed as u64);
         crate::chunk::io::init_io_pool(level_config.chunk_io_threads);
         let (namespace, name) = match dimension.minecraft_name.split_once(':') {
             Some((ns, n)) => (ns, n),
@@ -216,77 +195,6 @@ impl Level {
             poi_folder,
         });
 
-        let mut is_flat = false;
-        let mut flat_layers = Vec::new();
-        let mut flat_biome = "minecraft:plains".to_string();
-        let mut generator_settings_name: Option<String> = None;
-        let mut biome_source: Option<crate::world_info::BiomeSource> = None;
-        let mut structure_overrides: Option<Vec<String>> = None;
-
-        if let Some(generator) = generator {
-            biome_source.clone_from(&generator.biome_source);
-
-            if generator.generator_type == "minecraft:flat" {
-                is_flat = true;
-                let flat_settings = generator
-                    .settings
-                    .as_ref()
-                    .and_then(crate::world_info::GeneratorSettings::as_flat_settings)
-                    .or_else(|| {
-                        crate::world_info::FlatLevelGeneratorPreset::from_name("classic_flat")
-                            .map(|p| p.settings)
-                    });
-                if let Some(flat_settings) = flat_settings {
-                    flat_layers = flat_settings.to_flat_layers();
-                    structure_overrides = flat_settings.structure_overrides_vec();
-                    flat_biome = flat_settings.biome;
-                }
-            } else if let Some(crate::world_info::GeneratorSettings::Reference(s)) =
-                &generator.settings
-            {
-                generator_settings_name = Some(s.clone());
-            }
-        }
-
-        let seed = Seed(seed as u64);
-        let world_gen: Arc<WorldGenerator> = Arc::from(get_world_gen_with_all_settings(
-            seed,
-            dimension,
-            is_flat,
-            flat_layers,
-            flat_biome,
-            generator_settings_name.as_deref(),
-            biome_source.as_ref(),
-            structure_overrides.as_deref(),
-        ));
-        if let Some(cache) = world_gen.global_structure_cache() {
-            cache.ensure_strongholds_generated();
-        }
-
-        let target_format =
-            crate::chunk::io::converter::RegionFormat::from_config(&level_config.chunk);
-        for folder in [&level_folder.region_folder, &level_folder.entities_folder] {
-            match crate::chunk::io::converter::convert_folder(folder, &level_config.chunk, true) {
-                Ok(stats) if stats.regions_converted > 0 => {
-                    info!(
-                        "Converted {} region(s) ({} chunk(s)) in {} to {} format",
-                        stats.regions_converted,
-                        stats.chunks_converted,
-                        folder.display(),
-                        target_format.name()
-                    );
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    error!(
-                        "Failed converting region files in {} to {} format: {err}",
-                        folder.display(),
-                        target_format.name()
-                    );
-                }
-            }
-        }
-
         let chunk_saver = match &level_config.chunk {
             ChunkConfig::Linear => Arc::new(ChunkSaver::Linear(ChunkFileManager::new(()))),
             ChunkConfig::Anvil(config) => {
@@ -315,7 +223,7 @@ impl Level {
             seed,
             world_portal: ArcSwap::new(Arc::new(None)),
             chunk_save_hook: ArcSwap::new(Arc::new(None)),
-            world_gen: ArcSwap::new(world_gen),
+            dimension,
             level_folder,
             lighting_config: level_config.lighting,
             light_engine: DynamicLightEngine::new(),
@@ -326,7 +234,12 @@ impl Level {
             loaded_chunk_changes: Arc::new(SegQueue::new()),
             loaded_entity_chunks: Arc::default(),
             chunks_with_scheduled_ticks: Arc::new(dashmap::DashSet::new()),
-            chunk_loading: Mutex::new(ChunkLoading::new(level_channel.clone())),
+            fixed_window: level_config.fixed_window,
+            chunk_loading: Mutex::new(if level_config.fixed_window {
+                ChunkLoading::fixed_window(level_channel.clone())
+            } else {
+                ChunkLoading::new(level_channel.clone())
+            }),
             chunk_watchers: Arc::new(DashMap::new()),
             tasks: TaskTracker::new(),
             rt_handle,
@@ -343,8 +256,8 @@ impl Level {
             chunk_listener: listener.clone(),
         });
 
-        GenerationSchedule::create(
-            4,
+        ChunkSchedule::create(
+            1,
             level_ref.clone(),
             level_channel,
             listener,
@@ -364,15 +277,6 @@ impl Level {
             .as_ref()
             .as_ref()
             .and_then(Weak::upgrade)
-    }
-
-    pub fn set_world_gen(&self, generator: Arc<WorldGenerator>) {
-        self.world_gen.store(generator);
-    }
-
-    #[must_use]
-    pub fn world_gen(&self) -> Arc<WorldGenerator> {
-        self.world_gen.load_full()
     }
 
     pub fn spawn_entity_generation(self: &Arc<Self>, pos: Vector2<i32>) {
@@ -763,21 +667,19 @@ impl Level {
         self: &Arc<Self>,
         pos: Vector2<i32>,
         f: F,
-    ) -> R {
-        // Check if already in memory
+    ) -> Option<R> {
         if let Some(res) = self.read_chunk_sync(&pos, &f) {
-            return res;
+            return Some(res);
         }
-        let chunk = self.fetch_chunk(pos).await;
-        if self.loaded_chunks.insert(pos, chunk.clone()).is_none() {
-            self.loaded_chunk_changes
-                .push(LoadedChunkChange::Loaded(pos));
-        }
-        f(&chunk)
+        let chunk = self.fetch_chunk(pos).await?;
+        Some(f(&chunk))
     }
 
     /// Returns whether the chunk at `pos` is currently loaded in memory or exists on disk.
     pub async fn is_chunk_generated(&self, pos: Vector2<i32>) -> bool {
+        if !self.terrain_allowed(pos) {
+            return false;
+        }
         if self.is_chunk_loaded(&pos) {
             return true;
         }
@@ -789,6 +691,9 @@ impl Level {
     /// Deletes an unloaded chunk (and its entity chunk) from disk storage.
     /// Returns `false` if the chunk is currently loaded or did not exist on disk.
     pub async fn delete_chunk(&self, pos: Vector2<i32>) -> bool {
+        if !self.terrain_allowed(pos) {
+            return false;
+        }
         if self.is_chunk_loaded(&pos) {
             return false;
         }
@@ -804,7 +709,17 @@ impl Level {
         std::iter::from_fn(|| self.loaded_chunk_changes.pop())
     }
 
-    async fn fetch_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> SyncChunk {
+    #[must_use]
+    pub const fn terrain_allowed(&self, pos: Vector2<i32>) -> bool {
+        !self.fixed_window
+            || (pos.x.unsigned_abs() <= ChunkLoading::FIXED_RADIUS as u32
+                && pos.y.unsigned_abs() <= ChunkLoading::FIXED_RADIUS as u32)
+    }
+
+    async fn fetch_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> Option<SyncChunk> {
+        if !self.terrain_allowed(pos) {
+            return None;
+        }
         let recv = self.chunk_listener.add_single_chunk_listener(pos);
 
         {
@@ -816,9 +731,15 @@ impl Level {
             lock.send_change();
         };
 
-        let chunk = recv
-            .await
-            .unwrap_or_else(|_| ChunkData::empty_sync(pos.x, pos.y));
+        // Register before rechecking the map so a racing publication is visible.
+        let chunk = if let Some(chunk) = self.loaded_chunks.get(&pos) {
+            Some(chunk.clone())
+        } else {
+            tokio::select! {
+                chunk = recv => chunk.ok(),
+                () = self.cancel_token.cancelled() => None,
+            }
+        };
 
         {
             let mut lock = self
@@ -868,6 +789,7 @@ impl Level {
             let fetch_task = async {
                 let to_fetch: Vec<_> = chunks
                     .iter()
+                    .filter(|pos| level.terrain_allowed(**pos))
                     .filter(|pos| {
                         level.loaded_entity_chunks.get(pos).is_none_or(|chunk| {
                             let _ = sender.try_send((Arc::downgrade(chunk.value()), false));
@@ -928,6 +850,16 @@ impl Level {
     }
 
     pub async fn get_entity_chunk(self: &Arc<Self>, pos: Vector2<i32>) -> SyncEntityChunk {
+        if !self.terrain_allowed(pos) {
+            // Out-of-bounds queries get no backing file or entry in the resident map.
+            return Arc::new(ChunkEntityData {
+                x: pos.x,
+                z: pos.y,
+                data: std::sync::Mutex::new(Vec::new()),
+                live: AtomicBool::new(false),
+                dirty: AtomicBool::new(false),
+            });
+        }
         if let Some(chunk) = self.loaded_entity_chunks.get(&pos) {
             return chunk.clone();
         }
@@ -1073,6 +1005,33 @@ impl Level {
         Biome::from_id(id.flatten().unwrap_or(0)).unwrap_or(&Biome::THE_VOID)
     }
 
+    /// Search only structure starts recorded in resident chunks.
+    pub fn nearest_loaded_structure(
+        &self,
+        origin: BlockPos,
+        wanted: &[pumpkin_data::structures::StructureKeys],
+    ) -> Option<BlockPos> {
+        self.loaded_chunks
+            .iter()
+            .filter_map(|chunk| {
+                let bounds = chunk
+                    .structure_spawn_bounds
+                    .get_or_init(|| crate::chunk::ChunkStructureBounds::from_saved_chunk(&chunk));
+                bounds
+                    .iter()
+                    .find(|b| wanted.contains(&b.structure))
+                    .map(|b| {
+                        let p = b.bounding_box.min;
+                        BlockPos::new(p.x, p.y, p.z)
+                    })
+            })
+            .min_by_key(|p| {
+                let dx = i64::from(p.0.x) - i64::from(origin.0.x);
+                let dz = i64::from(p.0.z) - i64::from(origin.0.z);
+                dx * dx + dz * dz
+            })
+    }
+
     pub fn with_structure_spawn_bounds<R>(
         &self,
         position: &BlockPos,
@@ -1080,30 +1039,9 @@ impl Level {
     ) -> Option<R> {
         let chunk_pos = position.chunk_position();
         let chunk = self.loaded_chunks.get(&chunk_pos)?.value().clone();
-        let bounds = chunk.structure_spawn_bounds.get_or_init(|| {
-            let world_gen = self.world_gen.load();
-            let crate::generation::generator::WorldGenerator::Noise(noise_gen) = &**world_gen
-            else {
-                return Box::new([]);
-            };
-            let references = crate::ProtoChunk::structure_references_in_chunk(
-                noise_gen,
-                chunk.x,
-                chunk.z,
-                chunk.section.min_y,
-                (chunk.section.count * crate::chunk::palette::BlockPalette::SIZE) as u16,
-                |key| {
-                    !pumpkin_data::structures::Structure::get(&key)
-                        .spawn_overrides
-                        .is_empty()
-                },
-            );
-            crate::chunk::ChunkStructureBounds::from_collectors(
-                chunk.x,
-                chunk.z,
-                references.iter().map(|(k, col)| (*k, col.as_ref())),
-            )
-        });
+        let bounds = chunk
+            .structure_spawn_bounds
+            .get_or_init(|| crate::chunk::ChunkStructureBounds::from_saved_chunk(&chunk));
         Some(f(bounds))
     }
 

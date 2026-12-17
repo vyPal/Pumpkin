@@ -105,6 +105,9 @@ impl LegacyRemap {
     }
 }
 
+#[cfg(target_arch = "riscv32")]
+const LEGACY_FILES: &[(i32, &str)] = &[];
+#[cfg(not(target_arch = "riscv32"))]
 const LEGACY_FILES: &[(i32, &str)] = &[
     (5023, include_str!("../../../../../assets/legacy/5023.json")),
     (5136, include_str!("../../../../../assets/legacy/5136.json")),

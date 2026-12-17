@@ -6,9 +6,19 @@ impl PendingConnection {
     /// plugin rewrites them in `JavaConnectionPacketSentEvent`.
     pub async fn handle_known_packs(&mut self, server: &Server) {
         let version = CURRENT_MC_VERSION;
-        let synced = server.datapack_manager.get_all_synced_registries();
-        for reg in &synced {
-            self.send_packet_now(&CRegistryData::new(&reg.registry_id, &reg.registry_entries))
+        for reg in server
+            .datapack_manager
+            .dynamic_registry_manager
+            .synced_snapshot()
+        {
+            let custom;
+            let entries = if reg.registry_id == "minecraft:test_instance" {
+                custom = server.datapack_manager.get_test_instance_registry_entries();
+                &custom
+            } else {
+                &reg.entries
+            };
+            self.send_packet_now(&CRegistryData::new(&reg.registry_id, entries))
                 .await;
         }
         let mut tags = Vec::new();

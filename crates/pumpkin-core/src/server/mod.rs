@@ -7,7 +7,6 @@ use crate::data::player_server::ServerPlayerData;
 use crate::entity::NBTStorage;
 use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
-use crate::net::authentication::fetch_mojang_public_keys;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
 use crate::plugin::PluginManager;
 use crate::plugin::loader::PluginLoader;
@@ -23,11 +22,11 @@ use crate::{
 use arc_swap::ArcSwap;
 use connection_cache::{CachedBranding, CachedStatus};
 use key_store::KeyStore;
+use portable_atomic::AtomicI64;
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_data::dimension::Dimension;
 use pumpkin_util::permission::PermissionManager;
 use pumpkin_util::text::color::NamedColor;
-use pumpkin_world::generation::generator::GeneratorInit;
 use pumpkin_world::level::Level;
 use pumpkin_world::world::WorldPortalExt;
 use tracing::{debug, error, info, warn};
@@ -42,16 +41,14 @@ use pumpkin_util::text::TextComponent;
 use pumpkin_world::world_info::anvil::{
     AnvilLevelInfo, LEVEL_DAT_BACKUP_FILE_NAME, LEVEL_DAT_FILE_NAME,
 };
-use pumpkin_world::world_info::{
-    DataPacks, LevelData, WorldInfoError, WorldInfoReader, WorldInfoWriter,
-};
+use pumpkin_world::world_info::{LevelData, WorldInfoError, WorldInfoReader, WorldInfoWriter};
 use rand::seq::IndexedRandom;
 use rayon::prelude::*;
 use rsa::PublicKey as RsaPublicKey;
 use std::fs;
 use std::net::IpAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32};
 use std::{future::Future, sync::atomic::Ordering, time::Duration};
 use tokio::sync::OnceCell;
 use tokio::task::JoinHandle;
@@ -65,6 +62,7 @@ pub mod enchantment;
 mod key_store;
 pub mod perf_profiler;
 pub mod recipe;
+pub(crate) mod s31;
 pub mod scheduler;
 pub mod seasonal_events;
 pub mod server_test_manager;
@@ -86,8 +84,6 @@ pub struct Server {
     pub basic_config: BasicConfiguration,
     pub advanced_config: AdvancedConfiguration,
     pub telemetry_config: TelemetryConfig,
-    /// Tracks active and completed player session durations for anonymous telemetry.
-    pub telemetry_sessions: crate::telemetry::TelemetrySessionTracker,
 
     pub data: VanillaData,
 
@@ -99,9 +95,6 @@ pub struct Server {
 
     /// Handles cryptographic keys for secure communication.
     key_store: OnceCell<Arc<KeyStore>>,
-    /// Bedrock OIDC provider keys, fetched on startup for 1.26.10+ token validation.
-    pub bedrock_oidc_keys: Arc<OnceCell<(String, pumpkin_auth::jwt::Jwks)>>,
-    /// Cached Bedrock server private key (process-lifetime). Generated on first Bedrock login and reused.
     /// Manages server status information.
     listing: std::sync::Mutex<CachedStatus>,
     /// Saves server branding information.
@@ -149,6 +142,7 @@ pub struct Server {
     pub white_list: AtomicBool,
     /// Manages the server's tick rate, freezing, and sprinting
     pub tick_rate_manager: Arc<ServerTickRateManager>,
+    pub(crate) s31: s31::Monitor,
     /// Stores the duration of the last 100 ticks for performance analysis
     pub tick_times_nanos: std::sync::Mutex<[i64; 100]>,
     /// Aggregated tick times for efficient rolling average calculation
@@ -179,8 +173,6 @@ pub struct Server {
     pub stop_token: CancellationToken,
     /// Set once shutdown closes admission, so the shutdown kick pass sees every admitted player.
     admission_closed: std::sync::RwLock<bool>,
-    /// Stores the latest available Pumpkin release if the startup update checker found a newer version.
-    pub available_update: std::sync::OnceLock<crate::update_checker::GitHubRelease>,
 
     // world stuff which maybe should be put into a struct
     pub level_info: Arc<ArcSwap<LevelData>>,
@@ -223,30 +215,6 @@ impl Server {
                 }
                 level_info
             }
-            Err(WorldInfoError::InfoNotFound) => {
-                warn!(
-                    "No {LEVEL_DAT_FILE_NAME} in {}, creating a new world with seed {}",
-                    world_path.display(),
-                    basic_config.seed.0 as i64
-                );
-                let overworld_gen = pumpkin_world::generation::generator::VanillaGenerator::new(
-                    basic_config.seed,
-                    Dimension::OVERWORLD,
-                );
-                let mut default_data =
-                    LevelData::from_world_generator(basic_config.seed, &overworld_gen);
-                if basic_config.hardcore {
-                    default_data.difficulty = Difficulty::Hard;
-                    default_data.difficulty_locked = true;
-                }
-                default_data.data_packs = DataPacks {
-                    enabled: basic_config.initial_enabled_packs.clone(),
-                    disabled: basic_config.initial_disabled_packs.clone(),
-                };
-                DatapackManager::configure_world_packs(&world_path, &mut default_data, true);
-                AnvilLevelInfo.write_world_info(&default_data, &world_path)?;
-                default_data
-            }
             Err(
                 error @ (WorldInfoError::UnsupportedDataVersion(_)
                 | WorldInfoError::UnsupportedLevelVersion(_)),
@@ -260,7 +228,7 @@ impl Server {
                 error!("Failed to load the world data in {}!", world_path.display());
                 error!("{error}");
                 error!(
-                    "Refusing to continue: a default world would generate different terrain on top of the existing region files. Restore {LEVEL_DAT_FILE_NAME} from {LEVEL_DAT_BACKUP_FILE_NAME}, which also holds a copy of the world seed, or move the world folder aside to start a new world."
+                    "Refusing to continue: a default world would generate different terrain on top of the existing region files. Restore {LEVEL_DAT_FILE_NAME} from {LEVEL_DAT_BACKUP_FILE_NAME}, which also holds a copy of the world seed, or supply a pre-generated world."
                 );
                 error!("Failed to load the world data! See the logs for more info.");
                 return Err(error);
@@ -329,7 +297,7 @@ impl Server {
             management_settings,
         ));
 
-        let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        let cpus = 1usize;
         let simulation_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(cpus)
@@ -337,7 +305,7 @@ impl Server {
                 .build()
                 .map_err(|e| WorldInfoError::IoError(std::io::Error::other(e)))?,
         );
-        let compute_threads = (cpus / 2).clamp(2, 8);
+        let compute_threads = 1;
         let compute_pool = Arc::new(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(compute_threads)
@@ -350,7 +318,6 @@ impl Server {
             basic_config,
             advanced_config,
             telemetry_config,
-            telemetry_sessions: crate::telemetry::TelemetrySessionTracker::default(),
             data: vanilla_data,
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
             permission_manager,
@@ -367,7 +334,6 @@ impl Server {
             block_registry: block_registry.clone(),
             item_registry: super::item::items::default_registry(),
             key_store: OnceCell::new(),
-            bedrock_oidc_keys: Arc::new(OnceCell::new()),
             listing,
             branding: CachedBranding::new(),
             bossbars: std::sync::Mutex::new(CustomBossbars::new()),
@@ -382,6 +348,7 @@ impl Server {
             advancement_manager,
             white_list,
             tick_rate_manager,
+            s31: s31::Monitor::new(),
             tick_times_nanos: std::sync::Mutex::new([0; 100]),
             aggregated_tick_times_nanos: AtomicI64::new(0),
             tick_count: AtomicI32::new(0),
@@ -400,83 +367,16 @@ impl Server {
             world_info_writer: Arc::new(AnvilLevelInfo),
             level_info,
             management_hub,
-            available_update: std::sync::OnceLock::new(),
         };
         let server = Arc::new(server);
 
-        // Fetch / generate keys in background tasks to avoid blocking startup
-        let server_clone = server.clone();
-        server.spawn_task(async move {
-            let key_store = Arc::new(KeyStore::new());
-            let _ = server_clone.key_store.set(key_store);
-        });
-
-        if server.basic_config.allow_chat_reports {
-            let server_clone = server.clone();
-            server.spawn_task(async move {
-                let auth_config = server_clone
-                    .advanced_config
-                    .networking
-                    .java
-                    .authentication
-                    .clone();
-                let keys = fetch_mojang_public_keys(&auth_config)
-                    .await
-                    .unwrap_or_else(|e| {
-                        error!("Failed to fetch Mojang keys: {e}");
-                        Vec::new()
-                    });
-                server_clone.mojang_public_keys.store(Arc::new(keys));
-            });
-        }
-
-        if server.advanced_config.networking.bedrock.online_mode
-            && server
-                .advanced_config
-                .networking
-                .bedrock
-                .authentication
-                .enabled
-        {
-            let server_clone = server.clone();
-            server.spawn_task(async move {
-                let auth = server_clone
-                    .advanced_config
-                    .networking
-                    .bedrock
-                    .authentication
-                    .clone();
-                let keys = match pumpkin_auth::jwt::fetch_oidc_jwks(
-                    auth.url.as_deref(),
-                    auth.connect_timeout,
-                    auth.read_timeout,
-                )
-                .await
-                {
-                    Ok(keys) => keys,
-                    Err(error) => {
-                        error!("Failed to fetch Bedrock OIDC keys: {error}");
-                        (String::new(), pumpkin_auth::jwt::Jwks { keys: Vec::new() })
-                    }
-                };
-                let _ = server_clone.bedrock_oidc_keys.set(keys);
-            });
-        }
-
+        // The offline build only initializes the key store on demand.
         let level_data = server.level_info.load_full();
-        let mut dimension_definitions = std::collections::HashMap::new();
-        server.datapack_manager.load_all_with_dimensions(
+        server.datapack_manager.load_all(
             &world_path,
             &level_data.data_packs.enabled,
             &server.recipe_manager,
-            Some(&mut dimension_definitions),
         );
-        let dimensions = DatapackManager::resolve_dimensions(
-            level_data.world_gen_settings.dimensions.clone(),
-            dimension_definitions,
-            &server.dimensions,
-        )?;
-
         let mut worlds_vec = Vec::new();
         for dim in &server.dimensions {
             info!(
@@ -489,16 +389,7 @@ impl Server {
             let dim = server
                 .datapack_manager
                 .with_dimension_type_attributes(dim.clone());
-            let generator = dimensions
-                .get(dim.minecraft_name)
-                .map(|definition| &definition.generator);
-            let level = Level::from_root_folder_with_generator(
-                &config,
-                world_path.clone(),
-                seed,
-                dim.clone(),
-                generator,
-            );
+            let level = Level::from_root_folder(&config, world_path.clone(), seed, dim.clone());
             let world = Arc::new(World::load(
                 level.clone(),
                 server.level_info.clone(),
@@ -512,9 +403,6 @@ impl Server {
             worlds_vec.push(world);
         }
 
-        // TODO: Refactor startup to share the resolved Overworld generator with these callbacks
-        // while keeping world publication after them. Until then, Nether and End callbacks can
-        // see the saved generator's flatness when a datapack overrides the Overworld.
         for world in &worlds_vec {
             let mut world_init_event =
                 crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
@@ -870,18 +758,6 @@ impl Server {
         let player = Arc::new(player);
         // Joining already sends play packets, which must reach `PacketSentEvent` for translation.
         player.client.set_player(player.clone());
-        let player_clone = player.clone();
-        self.spawn_task(async move {
-            let properties = player_clone.gameprofile.properties.load().clone();
-            if let Some(mut skin) = Player::fetch_skin(&properties).await {
-                if skin.skin_id == "Standard_Custom" {
-                    let skin_id = format!("pumpkin:{}", player_clone.gameprofile.id);
-                    skin.skin_id.clone_from(&skin_id);
-                    skin.full_id = skin_id;
-                }
-                player_clone.bedrock_skin.store(Arc::new(skin));
-            }
-        });
         {
             let mut advancements = player
                 .advancements
@@ -938,12 +814,6 @@ impl Server {
                         Some(player.gameprofile.name.clone()),
                     );
                     self.management_hub.broadcast_player_joined(&player_dto);
-                    if self.telemetry_config.enabled
-                        && !matches!(player.client.as_ref(), ClientPlatform::SimulatedPlayer(_))
-                    {
-                        self.telemetry_sessions.record_join(player.gameprofile.id);
-                    }
-
                     (player, world)
                 })
             }
@@ -1093,9 +963,6 @@ impl Server {
     }
 
     pub fn remove_player(&self, player: &Player) {
-        if self.telemetry_config.enabled {
-            self.telemetry_sessions.record_leave(player);
-        }
         let player_dto = crate::net::management::dto::PlayerDto::new(
             Some(player.gameprofile.id),
             Some(player.gameprofile.name.clone()),
@@ -1440,22 +1307,6 @@ impl Server {
         self.advanced_config.networking.java.max_players
     }
 
-    /// Starts the background telemetry task if enabled in configuration.
-    pub fn start_telemetry(self: &Arc<Self>) {
-        crate::telemetry::start_telemetry(self.clone());
-    }
-
-    /// Starts the background update checker task if enabled in configuration.
-    pub fn start_update_checker(self: &Arc<Self>) {
-        crate::update_checker::start_update_checker(self);
-    }
-
-    /// Notifies a joining player in chat if they are an operator and a Pumpkin update is available.
-    pub fn notify_update_if_op(&self, player: &Player) {
-        crate::update_checker::notify_update_if_op(self, player);
-    }
-
-    /// Generates a new container id.
     pub fn new_container_id(&self) -> u32 {
         self.container_id.fetch_add(1, Ordering::SeqCst)
     }
@@ -1556,8 +1407,10 @@ impl Server {
                 self.sync_game_time();
                 self.tick_players_and_network();
             }
+            let flush = std::time::Instant::now();
             self.flush_pending_block_updates();
             Self::resume_player_flushes(&suspended);
+            self.s31.flush(flush.elapsed());
         });
     }
 
@@ -1627,6 +1480,7 @@ impl Server {
 
     /// Updates the tick time statistics with the duration of the last tick.
     pub fn update_tick_times(&self, tick_duration_nanos: i64) {
+        self.s31.finish(tick_duration_nanos);
         let tick_count = self.tick_count.fetch_add(1, Ordering::Relaxed);
         let index = (tick_count % 100) as usize;
 

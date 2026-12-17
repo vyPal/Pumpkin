@@ -71,7 +71,6 @@ pub const DYNAMIC_REGISTRIES: &[(&str, &[&str])] = &[
         "minecraft:painting_variant",
         &["painting_variant", "painting_variants"],
     ),
-    ("minecraft:dimension", &["dimension", "dimensions"]),
     (
         "minecraft:dimension_type",
         &["dimension_type", "dimension_types"],
@@ -119,108 +118,6 @@ pub const DYNAMIC_REGISTRIES: &[(&str, &[&str])] = &[
             "worldgen/block_state_provider",
             "worldgen/block_state_providers",
         ],
-    ),
-    (
-        "minecraft:worldgen/carver",
-        &[
-            "worldgen/carver",
-            "worldgen/carvers",
-            "worldgen/configured_carver",
-            "worldgen/configured_carvers",
-        ],
-    ),
-    (
-        "minecraft:worldgen/configured_carver",
-        &[
-            "worldgen/configured_carver",
-            "worldgen/configured_carvers",
-            "worldgen/carver",
-            "worldgen/carvers",
-        ],
-    ),
-    (
-        "minecraft:worldgen/density_function",
-        &["worldgen/density_function", "worldgen/density_functions"],
-    ),
-    (
-        "minecraft:worldgen/feature",
-        &[
-            "worldgen/feature",
-            "worldgen/features",
-            "worldgen/configured_feature",
-            "worldgen/configured_features",
-        ],
-    ),
-    (
-        "minecraft:worldgen/configured_feature",
-        &[
-            "worldgen/configured_feature",
-            "worldgen/configured_features",
-            "worldgen/feature",
-            "worldgen/features",
-        ],
-    ),
-    (
-        "minecraft:worldgen/flat_level_generator_preset",
-        &[
-            "worldgen/flat_level_generator_preset",
-            "worldgen/flat_level_generator_presets",
-        ],
-    ),
-    (
-        "minecraft:worldgen/material_condition",
-        &[
-            "worldgen/material_condition",
-            "worldgen/material_conditions",
-        ],
-    ),
-    (
-        "minecraft:worldgen/material_rule",
-        &["worldgen/material_rule", "worldgen/material_rules"],
-    ),
-    (
-        "minecraft:worldgen/multi_noise_biome_source_parameter_list",
-        &[
-            "worldgen/multi_noise_biome_source_parameter_list",
-            "worldgen/multi_noise_biome_source_parameter_lists",
-        ],
-    ),
-    (
-        "minecraft:worldgen/noise",
-        &["worldgen/noise", "worldgen/noises"],
-    ),
-    (
-        "minecraft:worldgen/noise_settings",
-        &["worldgen/noise_settings"],
-    ),
-    (
-        "minecraft:worldgen/placed_feature",
-        &["worldgen/placed_feature", "worldgen/placed_features"],
-    ),
-    (
-        "minecraft:worldgen/processor_list",
-        &["worldgen/processor_list", "worldgen/processor_lists"],
-    ),
-    (
-        "minecraft:worldgen/structure",
-        &[
-            "worldgen/structure",
-            "worldgen/structures",
-            "worldgen/configured_structure",
-            "worldgen/configured_structures",
-        ],
-    ),
-    (
-        "minecraft:worldgen/structure_set",
-        &["worldgen/structure_set", "worldgen/structure_sets"],
-    ),
-    (
-        "minecraft:worldgen/template_pool",
-        &["worldgen/template_pool", "worldgen/template_pools"],
-    ),
-    (
-        "minecraft:worldgen/world_preset",
-        &["worldgen/world_preset", "worldgen/world_presets"],
     ),
 ];
 
@@ -309,14 +206,10 @@ fn load_registry_dir<S: std::hash::BuildHasher>(
     namespace: &str,
     dir: &Path,
     registry: &mut HashMap<String, RegistryEntryData, S>,
-    mut dimension_definitions: Option<&mut HashMap<String, Value>>,
 ) -> usize {
     let before = registry.len();
     load_registry_dir_recursive(namespace, dir, dir, &mut |entry_id, json| {
         let data = json_to_registry_nbt_bytes(&json);
-        if let Some(definitions) = dimension_definitions.as_deref_mut() {
-            definitions.insert(entry_id.clone(), json);
-        }
         registry.insert(
             entry_id.clone(),
             RegistryEntryData {
@@ -331,6 +224,10 @@ fn load_registry_dir<S: std::hash::BuildHasher>(
 const EXCLUDED_REGISTRY_DIRS: &[&str] = &[
     "recipe",
     "recipes",
+    // Only the explicit client registries above are read from worldgen.
+    "worldgen",
+    "dimension",
+    "dimensions",
     "function",
     "functions",
     "tags",
@@ -363,7 +260,6 @@ pub(crate) fn load_dynamic_registries_from_ns<
     namespace: &str,
     ns_path: &Path,
     registries: &mut HashMap<String, HashMap<String, RegistryEntryData, S1>, S2>,
-    mut dimension_definitions: Option<&mut HashMap<String, Value>>,
 ) -> usize {
     let mut total_loaded = 0;
     let mut visited_paths = HashSet::new();
@@ -374,13 +270,7 @@ pub(crate) fn load_dynamic_registries_from_ns<
             let reg_dir = ns_path.join(dir_name);
             if reg_dir.is_dir() {
                 visited_paths.insert(reg_dir.clone());
-                let dimension_definitions = if registry_id == "minecraft:dimension" {
-                    dimension_definitions.as_deref_mut()
-                } else {
-                    None
-                };
-                total_loaded +=
-                    load_registry_dir(namespace, &reg_dir, registry_map, dimension_definitions);
+                total_loaded += load_registry_dir(namespace, &reg_dir, registry_map);
             }
         }
     }
@@ -397,24 +287,9 @@ pub(crate) fn load_dynamic_registries_from_ns<
                 continue;
             }
 
-            if name == "worldgen" {
-                if let Ok(sub_entries) = fs::read_dir(&path) {
-                    for sub_entry in sub_entries.flatten() {
-                        let sub_path = sub_entry.path();
-                        let sub_name = sub_entry.file_name().to_string_lossy().to_string();
-                        if sub_path.is_dir() && !visited_paths.contains(&sub_path) {
-                            let reg_id = format!("{namespace}:worldgen/{sub_name}");
-                            let registry_map = registries.entry(reg_id).or_default();
-                            total_loaded +=
-                                load_registry_dir(namespace, &sub_path, registry_map, None);
-                        }
-                    }
-                }
-            } else {
-                let reg_id = format!("{namespace}:{name}");
-                let registry_map = registries.entry(reg_id).or_default();
-                total_loaded += load_registry_dir(namespace, &path, registry_map, None);
-            }
+            let reg_id = format!("{namespace}:{name}");
+            let registry_map = registries.entry(reg_id).or_default();
+            total_loaded += load_registry_dir(namespace, &path, registry_map);
         }
     }
 

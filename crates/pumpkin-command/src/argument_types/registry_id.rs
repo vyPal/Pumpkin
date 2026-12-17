@@ -75,21 +75,6 @@ impl RegistryIdArgumentType {
             &["minecraft:village_plains", "minecraft:ancient_city"],
         )
     }
-
-    /// Placed features, as `/place feature` takes them.
-    #[must_use]
-    pub const fn placed_feature() -> Self {
-        Self::with_names(
-            JavaClientArgumentType::Feature,
-            || {
-                pumpkin_data::placed_feature::PlacedFeature::all_names()
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect()
-            },
-            &["minecraft:acacia", "minecraft:amethyst_geode"],
-        )
-    }
 }
 
 impl<S: crate::source::CommandSource> ArgumentType<S> for RegistryIdArgumentType {

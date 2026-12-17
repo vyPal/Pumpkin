@@ -44,7 +44,6 @@ impl VegetationPatchFeature {
         block_registry: &dyn WorldPortalExt,
         min_y: i8,
         height: u16,
-        feature_name: pumpkin_data::placed_feature::PlacedFeature,
         random: &mut RandomGenerator,
         pos: BlockPos,
     ) -> bool {
@@ -62,15 +61,7 @@ impl VegetationPatchFeature {
             z_radius,
         );
 
-        self.distribute_vegetation(
-            chunk,
-            block_registry,
-            random,
-            min_y,
-            height,
-            feature_name,
-            &surface,
-        );
+        self.distribute_vegetation(chunk, block_registry, random, min_y, height, &surface);
 
         !surface.is_empty()
     }
@@ -202,7 +193,6 @@ impl VegetationPatchFeature {
         random: &mut RandomGenerator,
         min_y: i8,
         height: u16,
-        feature_name: pumpkin_data::placed_feature::PlacedFeature,
         surface: &JavaBlockPosHashSet,
     ) {
         let opposite_dir = self.surface_direction().opposite();
@@ -215,7 +205,6 @@ impl VegetationPatchFeature {
                     block_registry,
                     min_y,
                     height,
-                    feature_name,
                     random,
                     placement_pos,
                 );

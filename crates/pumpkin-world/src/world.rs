@@ -1,4 +1,3 @@
-use crate::generation::proto_chunk::GenerationCache;
 use bitflags::bitflags;
 use pumpkin_data::{Block, BlockState, BlockStateId, Mirror, Rotation, chunk::Biome};
 use pumpkin_nbt::compound::NbtCompound;
@@ -73,14 +72,6 @@ pub trait WorldPortalExt: Send + Sync {
         state_id: BlockStateId,
         rotation: Rotation,
     ) -> &'static BlockState;
-
-    fn spawn_mobs_for_chunk_generation(
-        &self,
-        cache: &mut dyn GenerationCache,
-        biome: &'static Biome,
-        chunk_x: i32,
-        chunk_z: i32,
-    );
 
     fn spawn_structure_entities(&self, _entities: Vec<(NbtCompound, &'static Biome, bool)>) {}
 }
