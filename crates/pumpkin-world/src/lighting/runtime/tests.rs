@@ -533,3 +533,61 @@ async fn broken_emitter_does_not_restore_phantom_light_from_queued_emission() {
 
     assert_eq!(engine.get_block_light_level(&level, &pos), Some(0));
 }
+
+#[tokio::test]
+async fn fixed_window_slices_and_shutdown_match_full_drain() {
+    fn burst() -> (Arc<Level>, TempDir) {
+        let (level, dir) = level_with(&[(0, 0)]);
+        let chunk = level
+            .loaded_chunks
+            .get(&Vector2::new(0, 0))
+            .expect("loaded")
+            .clone();
+        open_sky(&chunk);
+        for x in 0..16 {
+            for z in 0..16 {
+                for y in [SURFACE, SURFACE - 1] {
+                    chunk.set_block_absolute_y(x, y, z, Block::AIR.default_state.id);
+                    level
+                        .light_engine
+                        .update_lighting_at(BlockPos::new(x as i32, y, z as i32));
+                }
+            }
+        }
+        let lamp = BlockPos::new(8, SURFACE, 8);
+        chunk.set_block_absolute_y(8, SURFACE, 8, Block::GLOWSTONE.default_state.id);
+        level.light_engine.update_lighting_at(lamp);
+        (level, dir)
+    }
+    let (a, _dir_a) = burst();
+    let (b, _dir_b) = burst();
+    let (c, _dir_c) = burst();
+    settle(&a.light_engine, &a);
+    for level in [&b, &c] {
+        level
+            .light_engine
+            .drain_slice(level, super::FIXED_WINDOW_UPDATES);
+        assert!(!level.light_engine.queues_empty());
+    }
+    assert!((0..256).any(|_| {
+        b.light_engine.drain_slice(&b, super::FIXED_WINDOW_UPDATES);
+        b.light_engine.queues_empty()
+    }));
+    c.light_engine.finish_queued(&c);
+    assert!(c.light_engine.queues_empty());
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in SURFACE - 2..=SURFACE + 16 {
+                let pos = BlockPos::new(x, y, z);
+                let read = |l: &Arc<Level>| {
+                    (
+                        l.light_engine.get_block_light_level(l, &pos),
+                        l.light_engine.get_sky_light_level(l, &pos),
+                    )
+                };
+                assert_eq!(read(&a), read(&b), "sliced {pos:?}");
+                assert_eq!(read(&a), read(&c), "shutdown {pos:?}");
+            }
+        }
+    }
+}

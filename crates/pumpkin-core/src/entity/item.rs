@@ -579,6 +579,62 @@ impl ItemEntity {
         }
     }
 
+    /// Revalidate the support on the same fourth-tick schedule as a full
+    /// movement. No sleeping flag can go stale after a teleport or edit.
+    /// The caller checked the entire body for air this tick.
+    fn resting_support(&self, motion: Vector3<f64>) -> Option<&'static pumpkin_data::Block> {
+        use pumpkin_data::Block;
+        let e = &self.entity;
+        if !(e.on_ground.load(Relaxed) && motion.y < -1e-7 && motion.y >= -0.17)
+            || motion.x.abs() >= 1e-7
+            || motion.z.abs() >= 1e-7
+            || e.fall_distance.load() != 0.0
+            || !super::same_vector(e.movement_multiplier.load(), Vector3::default())
+        {
+            return None;
+        }
+        let support = e.block_pos.load().down();
+        let bounds = e.bounding_box.load();
+        if e.supporting_block_pos.load() != Some(support)
+            || bounds.min.y != f64::from(support.0.y + 1)
+        {
+            return None;
+        }
+        let world = e.world.load();
+        let mut block = None;
+        // The center cell is closest (ties favor larger coordinates).
+        // A seam can touch multiple cells. Reject protruding or partial
+        // neighbors, since those could change the contact geometry.
+        for below in BlockPos::iterate(
+            bounds.min_block_pos().down(),
+            BlockPos::floored_v(bounds.max).down(),
+        ) {
+            let state = world.get_block_state_if_loaded(&below)?;
+            if state.is_air() {
+                continue;
+            }
+            if !state.is_full_cube() {
+                return None;
+            }
+            let mut shapes = state.get_block_collision_shapes_at(&below);
+            let shape = shapes.next()?;
+            if !super::same_vector(shape.min, Vector3::default())
+                || !super::same_vector(shape.max, Vector3::new(1.0, 1.0, 1.0))
+                || shapes.next().is_some()
+            {
+                return None;
+            }
+            if below == support {
+                let floor = Block::from_state_id(state.id);
+                if floor.bounce_restitution != 0.0 || floor == &Block::POWDER_SNOW {
+                    return None;
+                }
+                block = Some(floor);
+            }
+        }
+        block
+    }
+
     fn move_and_apply_friction(
         &self,
         caller: &dyn EntityBase,
@@ -587,25 +643,41 @@ impl ItemEntity {
     ) -> bool {
         let entity = &self.entity;
 
-        entity.move_entity(caller, move_velo);
-        // Recheck the *new* box. Only air means no inside effects and no
-        // new fluid contact. Wet items still need their exit transition.
-        let still_dry = dry_air && entity.item_in_air();
-        if !still_dry {
-            entity.tick_block_collisions(caller);
-        }
-
-        // air drag
         let air_drag = 0.98;
         let mut friction = air_drag;
-        let on_ground = entity.on_ground.load(Ordering::SeqCst);
-
-        let mut velo = entity.velocity.load();
-        if on_ground {
-            let block_affecting_velo = entity.get_block_with_y_offset(0.999_999).1;
-            friction *= f64::from(block_affecting_velo.slipperiness);
+        let still_dry;
+        let on_ground;
+        if let Some(floor) = dry_air.then(|| self.resting_support(move_velo)).flatten() {
+            // collide_along returns zero for both sub-epsilon horizontal
+            // components. A full floor clips the downward step to zero.
+            // Retain normal speed, landing hooks, drag and velocity sync.
+            entity.horizontal_collision.store(false, Ordering::SeqCst);
+            entity.vertical_collision.store(true, Ordering::SeqCst);
+            let speed = f64::from(floor.get_speed_factor());
+            entity.velocity.store(move_velo.multiply(speed, 1.0, speed));
+            entity
+                .world
+                .load()
+                .block_registry
+                .update_entity_movement_after_fall_on(floor, caller);
+            still_dry = true;
+            on_ground = true;
+            friction *= f64::from(floor.slipperiness);
+        } else {
+            entity.move_entity(caller, move_velo);
+            // Wet items still need their exit transition.
+            still_dry = dry_air && entity.item_in_air();
+            if !still_dry {
+                entity.tick_block_collisions(caller);
+            }
+            on_ground = entity.on_ground.load(Ordering::SeqCst);
+            if on_ground {
+                let block_affecting_velo = entity.get_block_with_y_offset(0.999_999).1;
+                friction *= f64::from(block_affecting_velo.slipperiness);
+            }
         }
 
+        let mut velo = entity.velocity.load();
         velo = velo.multiply(friction, air_drag, friction);
 
         // a landing item bounces back up with half its speed
@@ -1105,6 +1177,16 @@ mod tests {
         assert!(e.on_ground.load(Relaxed));
         assert_eq!(item.item_age.load(Relaxed), 80);
         assert_eq!(item.get_pickup_delay(), 0);
+        let down = Vector3::new(0.0, -0.16, 0.0);
+        assert_eq!(item.resting_support(down), Some(&Block::STONE));
+        assert!(
+            item.resting_support(Vector3::new(0.02, -0.16, 0.0))
+                .is_none()
+        );
+        set(0, 63, Block::SLIME_BLOCK.default_state.id);
+        assert!(item.resting_support(down).is_none());
+        set(0, 63, Block::OAK_SLAB.default_state.id);
+        assert!(item.resting_support(down).is_none());
         set(0, 63, Block::AIR.default_state.id);
         for _ in 0..4 {
             tick();
@@ -1165,6 +1247,11 @@ mod tests {
         let a = &fast.entity;
         let b = &reference.entity;
         for tick in 1..=240 {
+            if tick == 180 {
+                let impulse = Vector3::new(-0.08, 0.2, 0.0);
+                a.push_by(impulse);
+                b.push_by(impulse);
+            }
             let phase = tick + a.entity_id;
             a.tick_count.store(tick, Relaxed);
             fast.tick_item(&fast);
@@ -1193,6 +1280,15 @@ mod tests {
                 b.velocity_dirty.swap(false, Relaxed)
             );
             assert_eq!(a.on_ground.load(Relaxed), b.on_ground.load(Relaxed));
+            assert_eq!(a.supporting_block_pos.load(), b.supporting_block_pos.load());
+            assert_eq!(
+                a.vertical_collision.load(Relaxed),
+                b.vertical_collision.load(Relaxed)
+            );
+            assert_eq!(
+                a.horizontal_collision.load(Relaxed),
+                b.horizontal_collision.load(Relaxed)
+            );
         }
         assert!(a.on_ground.load(Relaxed));
         world.level.shutdown().await;

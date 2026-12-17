@@ -76,6 +76,11 @@ impl Ray {
         BlockPos::floored_v(pos)
     }
 
+    #[expect(
+        clippy::inline_always,
+        reason = "Keep the RV32 fixed-point state in the caller's ray loop"
+    )]
+    #[inline(always)]
     pub(super) fn advance(&mut self) -> BlockPos {
         if let Some((pos, delta)) = &mut self.precise {
             *pos += *delta;

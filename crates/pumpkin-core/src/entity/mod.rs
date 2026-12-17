@@ -1878,6 +1878,15 @@ impl Collision {
     }
 }
 
+/// Bitwise equality avoids three software subtractions for unchanged
+/// finite positions and velocities on RV32.
+#[inline]
+pub(crate) const fn same_vector(a: Vector3<f64>, b: Vector3<f64>) -> bool {
+    a.x.to_bits() == b.x.to_bits()
+        && a.y.to_bits() == b.y.to_bits()
+        && a.z.to_bits() == b.z.to_bits()
+}
+
 impl Entity {
     #[must_use]
     pub fn get_server(&self) -> Option<std::sync::Arc<Server>> {
@@ -2399,7 +2408,11 @@ impl Entity {
     #[must_use]
     pub fn velocity_changed_since_sent(&self) -> bool {
         let velocity = self.velocity.load();
-        let diff = (velocity - self.last_sent_velocity.load()).length_squared();
+        let last = self.last_sent_velocity.load();
+        if same_vector(velocity, last) {
+            return false;
+        }
+        let diff = (velocity - last).length_squared();
         diff > 1.0e-7 || (diff > 0.0 && velocity.length_squared() == 0.0)
     }
 
@@ -2749,7 +2762,7 @@ impl Entity {
         caller: &dyn EntityBase,
     ) -> Vec<BoundingBox> {
         let mut collisions = Vec::new();
-        for entity in self.world.load().get_all_at_box(test_area) {
+        for entity in self.world.load().collision_candidates(test_area) {
             let other = entity.get_entity();
             if other.entity_id != self.entity_id
                 && !entity.is_spectator()
@@ -3158,7 +3171,11 @@ impl Entity {
         let old = self.last_pos.load();
         // A player's movement is its last client move, set by the move handlers
         if self.entity_type != &EntityType::PLAYER {
-            self.movement.store(pos - old);
+            self.movement.store(if same_vector(pos, old) {
+                Vector3::default()
+            } else {
+                pos - old
+            });
         }
         self.last_pos.store(pos);
         old

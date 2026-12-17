@@ -281,6 +281,59 @@ impl<'w> ExplosionChunks<'w> {
         }
     }
 
+    /// The caller pins a horizontal square of radius 2 * power + 2.
+    /// An air-only ray can travel at most 0.3 * 1.3 / 0.225 times
+    /// the power, so this same vertical range also covers every step.
+    /// Missing chunks read as air in `read_state_id`. A stale non-air
+    /// palette entry only makes this test more conservative.
+    fn empty_sections(&self, y: f64, radius: f64) -> bool {
+        let low = pumpkin_util::math::floor_to_i32(y - radius);
+        let high = pumpkin_util::math::floor_to_i32(y + radius);
+        self.chunks.iter().flatten().all(|chunk| {
+            let min = chunk.section.min_y;
+            let sections = chunk
+                .section
+                .block_sections
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            sections.iter().enumerate().all(|(index, section)| {
+                let bottom = min + index as i32 * 16;
+                bottom > high || bottom + 15 < low || section.has_only_air()
+            })
+        })
+    }
+
+    /// Upward rays never enter a lower voxel. A section containing
+    /// the floor can still be clear from the blast height upwards.
+    /// Hold one read guard per chunk and scan only that partial section.
+    fn open_above(&self, y: i32, high: i32) -> bool {
+        self.chunks.iter().flatten().all(|chunk| {
+            let min = chunk.section.min_y;
+            chunk.section.with_blocks(|sections| {
+                sections.iter().enumerate().all(|(index, section)| {
+                    let bottom = min + index as i32 * 16;
+                    if bottom > high || bottom + 15 < y || section.has_only_air() {
+                        return true;
+                    }
+                    if bottom >= y {
+                        return false;
+                    }
+                    for layer in (y - bottom) as usize..16 {
+                        for z in 0..16 {
+                            for x in 0..16 {
+                                if !pumpkin_data::block_properties::is_air(section.get(x, layer, z))
+                                {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    true
+                })
+            })
+        })
+    }
+
     /// Starts a pass: blocks may have changed since the previous one, so none of its reads
     /// are reused.
     fn next_pass(&self) {
@@ -544,9 +597,24 @@ impl<'a> Explosion<'a> {
             || block.id == Block::ACTIVATOR_RAIL.id
     }
 
+    fn search_radius(&self) -> f64 {
+        f64::from(self.power) * 2.0 + 2.0
+    }
+
     /// Vanilla `calculateExplodedPositions`, shuffled like `interactWithBlocks`.
     fn get_blocks_to_destroy(&self, world: &World, blocks: &ExplosionChunks<'_>) -> Vec<BlockPos> {
         // TODO: vanilla rolls from `level.random`; same odds, not seed-reproducible.
+        // The entirely empty case has no resistance, interactions or
+        // candidates. Keep the RNG sequence and all subsequent damage,
+        // entity, event and packet handling unchanged.
+        if (0.0..=64.0).contains(&self.power)
+            && blocks.empty_sections(self.pos.y, self.search_radius())
+        {
+            for _ in 0..(16 * 16 * 16 - 14 * 14 * 14) {
+                let _ = rand::random::<f32>();
+            }
+            return Vec::new();
+        }
         let positions = self.exploded_positions(world, blocks, rand::random::<f32>);
         let mut positions: Vec<_> = positions.into_iter().collect();
         // TODO: vanilla shuffles with `level.random`, same odds, not seed-reproducible.
@@ -575,6 +643,11 @@ impl<'a> Explosion<'a> {
         blocks.next_pass();
 
         let origin = super::s31_ray::Origin::new(self.pos);
+        let clear_above = (0.0..=8.0).contains(&self.power)
+            && blocks.open_above(
+                origin.base.0.y,
+                pumpkin_util::math::floor_to_i32(self.pos.y + self.search_radius()),
+            );
         for x in 0..16 {
             for y in 0..16 {
                 for z in 0..16 {
@@ -582,18 +655,21 @@ impl<'a> Explosion<'a> {
                         continue;
                     }
 
+                    let random_val = ray_roll();
+                    if y >= 8 && clear_above {
+                        continue;
+                    }
                     let mut ray = origin.ray(x, y, z);
                     let mut block_pos = origin.base;
-                    let random_val = ray_roll();
                     let mut h = self.power * random_val.mul_add(0.6, 0.7);
                     let mut cell: Option<RayCell> = None;
 
                     while h > 0.0 {
-                        if !world.is_in_build_limit(block_pos) {
-                            break;
-                        }
-
-                        if cell.as_ref().is_some_and(|cell| cell.pos != block_pos) {
+                        // The limit check is constant while we stay in one voxel.
+                        if cell.as_ref().is_none_or(|cell| cell.pos != block_pos) {
+                            if !world.is_in_build_limit(block_pos) {
+                                break;
+                            }
                             cell = None;
                         }
                         let cell = cell.get_or_insert_with(|| {
@@ -637,6 +713,15 @@ impl<'a> Explosion<'a> {
         block_pos: BlockPos,
     ) -> RayCell {
         let state_id = blocks.state_id(&block_pos);
+        if state_id == Block::AIR.default_state.id {
+            return RayCell {
+                pos: block_pos,
+                block: &Block::AIR,
+                resistance: RayResistance::Empty,
+                protects_rail: false,
+                added: false,
+            };
+        }
         let (block, state) = BlockState::from_id_with_block(state_id);
         let (_fluid, fluid_state) = Fluid::fluid_state_of(state_id);
 
@@ -829,6 +914,113 @@ impl<'a> Explosion<'a> {
         }
     }
 
+    /// Only visibility is consumed by explosions. Traverse the exact same
+    /// blocks as clip(Collider, None), stopping on the first intersecting
+    /// shape. No fluid, closest-face or miss packet data is needed.
+    fn occluded(
+        blocks: &(impl BlockAccessor + ?Sized),
+        from: Vector3<f64>,
+        to: Vector3<f64>,
+    ) -> bool {
+        pumpkin_world::clip::traverse_blocks(from, to, |pos| {
+            let state = blocks.get_block_state(pos);
+            if state.is_air() {
+                return None;
+            }
+            let offset = pos.0.to_f64();
+            state
+                .get_block_collision_shapes_at(pos)
+                .any(|shape| {
+                    pumpkin_world::clip::intersects_aabb_with_hit(
+                        from,
+                        to,
+                        shape.min + offset,
+                        shape.max + offset,
+                    )
+                    .is_some()
+                })
+                .then_some(())
+        })
+        .is_some()
+    }
+
+    /// If every cell in the box enclosing all sample segments is air,
+    /// every ray misses. Clip extends the ends by 1e-7 of the segment,
+    /// so pad both sides, including exact block faces. Keep the ordinary
+    /// traversal for large boxes and anywhere near an obstruction.
+    fn open_exposure(
+        blocks: &(impl BlockAccessor + ?Sized),
+        center: Vector3<f64>,
+        first: Vector3<f64>,
+        last: Vector3<f64>,
+    ) -> bool {
+        let span = |a: f64, b: f64, c: f64| {
+            if ![a, b, c].into_iter().all(|v| v.abs() < 4096.) {
+                return None;
+            }
+            let low = a.min(c);
+            let high = b.max(c);
+            if high - low > 16.0 {
+                return None;
+            }
+            let floor = pumpkin_util::math::floor_to_i32;
+            Some((floor(low - 0.00001), floor(high + 0.00001)))
+        };
+        let (Some((x0, x1)), Some((y0, y1)), Some((z0, z1))) = (
+            span(first.x, last.x, center.x),
+            span(first.y, last.y, center.y),
+            span(first.z, last.z, center.z),
+        ) else {
+            return false;
+        };
+        if (x1 - x0 + 1) * (y1 - y0 + 1) * (z1 - z0 + 1) > 160 {
+            return false;
+        }
+        BlockPos::iterate(BlockPos::new(x0, y0, z0), BlockPos::new(x1, y1, z1))
+            .all(|p| blocks.get_block_state(&p).is_air())
+    }
+
+    /// Small entities have just two horizontal sample layers. All points
+    /// on the lower layer can start on the same solid face. Clip extends
+    /// each start away from the blast, visiting the supporting cell first.
+    /// A shape containing every original start guarantees a hit at t=0.
+    fn covered_layer(
+        blocks: &(impl BlockAccessor + ?Sized),
+        center: Vector3<f64>,
+        first: Vector3<f64>,
+        last: Vector3<f64>,
+    ) -> bool {
+        if center.y <= first.y {
+            return false;
+        }
+        let adjusted = first.lerp(&center, -1.0e-7);
+        let cell = BlockPos::floored_v(adjusted);
+        // Keep the whole rectangle away from X/Z faces. This padding
+        // covers the clip extension on segments of at most 16 blocks
+        // per axis, as proved by the open_exposure check above it.
+        let min = cell.0.to_f64();
+        if first.x <= min.x + 0.00001
+            || last.x >= min.x + 0.99999
+            || first.z <= min.z + 0.00001
+            || last.z >= min.z + 0.99999
+        {
+            return false;
+        }
+        blocks
+            .get_block_state(&cell)
+            .get_block_collision_shapes_at(&cell)
+            .any(|s| {
+                let low = min + s.min;
+                let high = min + s.max;
+                first.x >= low.x
+                    && last.x <= high.x
+                    && first.z >= low.z
+                    && last.z <= high.z
+                    && first.y >= low.y
+                    && first.y <= high.y
+            })
+    }
+
     fn calculate_exposure(
         explosion_pos: &Vector3<f64>,
         entity: &Entity,
@@ -847,32 +1039,33 @@ impl<'a> Explosion<'a> {
         let offset_x = (1.0 - (1.0 / step_x).floor() * step_x) / 2.0;
         let offset_z = (1.0 - (1.0 / step_z).floor() * step_z) / 2.0;
 
+        let first = bbox.min.add_raw(offset_x, 0.0, offset_z);
+        let last = bbox.max.add_raw(offset_x, 0.0, offset_z);
+        if Self::open_exposure(blocks, *explosion_pos, first, last) {
+            return 1.0;
+        }
+        if step_y > 0.5 && step_y <= 1.0 {
+            let upper = first.add_raw(0.0, (bbox.max.y - bbox.min.y) * step_y, 0.0);
+            if Self::open_exposure(blocks, *explosion_pos, upper, last)
+                && Self::covered_layer(blocks, *explosion_pos, first, last)
+            {
+                return 0.5;
+            }
+        }
+
         let mut visible_points = 0;
         let mut total_points = 0;
 
         let mut k = 0.0;
         while k <= 1.0 {
+            let n = bbox.min.x + (bbox.max.x - bbox.min.x) * k + offset_x;
             let mut l = 0.0;
             while l <= 1.0 {
+                let o = bbox.min.y + (bbox.max.y - bbox.min.y) * l;
                 let mut m = 0.0;
                 while m <= 1.0 {
-                    let n = bbox.min.x + (bbox.max.x - bbox.min.x) * k;
-                    let o = bbox.min.y + (bbox.max.y - bbox.min.y) * l;
-                    let p = bbox.min.z + (bbox.max.z - bbox.min.z) * m;
-
-                    let vec3d = Vector3::new(n + offset_x, o, p + offset_z);
-
-                    if pumpkin_world::clip::clip(
-                        blocks,
-                        &pumpkin_world::clip::ClipContext::new(
-                            vec3d,
-                            *explosion_pos,
-                            pumpkin_world::clip::ClipBlock::Collider,
-                            pumpkin_world::clip::ClipFluid::None,
-                        ),
-                    )
-                    .is_miss
-                    {
+                    let p = bbox.min.z + (bbox.max.z - bbox.min.z) * m + offset_z;
+                    if !Self::occluded(blocks, Vector3::new(n, o, p), *explosion_pos) {
                         visible_points += 1;
                     }
 
@@ -956,7 +1149,7 @@ impl<'a> Explosion<'a> {
         // Vanilla collects the positions before `hurtEntities`: a crystal set off by the damage
         // must not change which blocks this explosion breaks. `Keep` counts them too, for the packet.
         // Covers the rays (at most 1.74 × power long) and the entity search box (2 × power + 1).
-        let chunks = ExplosionChunks::around(world, self.pos, f64::from(self.power) * 2.0 + 2.0);
+        let chunks = ExplosionChunks::around(world, self.pos, self.search_radius());
         let rays = std::time::Instant::now();
         let candidate_blocks = self.get_blocks_to_destroy(world, &chunks);
         let rays_elapsed = rays.elapsed();
@@ -1087,6 +1280,121 @@ mod tests {
     use pumpkin_data::item_stack::ItemStack;
     use pumpkin_data::{Block, fluid::Fluid, particle::Particle, sound::Sound, tag};
     use pumpkin_util::math::{position::BlockPos, vector3::Vector3};
+
+    // Independent Phase C reference, including the original sample order.
+    fn original_exposure(
+        explosion_pos: &Vector3<f64>,
+        entity: &crate::entity::Entity,
+        blocks: &(impl super::BlockAccessor + ?Sized),
+    ) -> f32 {
+        let bbox = entity.bounding_box.load();
+
+        let step_x = 1.0 / ((bbox.max.x - bbox.min.x) * 2.0 + 1.0);
+        let step_y = 1.0 / ((bbox.max.y - bbox.min.y) * 2.0 + 1.0);
+        let step_z = 1.0 / ((bbox.max.z - bbox.min.z) * 2.0 + 1.0);
+
+        if step_x < 0.0 || step_y < 0.0 || step_z < 0.0 {
+            return 0.0;
+        }
+
+        let offset_x = (1.0 - (1.0 / step_x).floor() * step_x) / 2.0;
+        let offset_z = (1.0 - (1.0 / step_z).floor() * step_z) / 2.0;
+
+        let mut visible_points = 0;
+        let mut total_points = 0;
+
+        let mut k = 0.0;
+        while k <= 1.0 {
+            let mut l = 0.0;
+            while l <= 1.0 {
+                let mut m = 0.0;
+                while m <= 1.0 {
+                    let n = bbox.min.x + (bbox.max.x - bbox.min.x) * k;
+                    let o = bbox.min.y + (bbox.max.y - bbox.min.y) * l;
+                    let p = bbox.min.z + (bbox.max.z - bbox.min.z) * m;
+
+                    let vec3d = Vector3::new(n + offset_x, o, p + offset_z);
+
+                    if pumpkin_world::clip::clip(
+                        blocks,
+                        &pumpkin_world::clip::ClipContext::new(
+                            vec3d,
+                            *explosion_pos,
+                            pumpkin_world::clip::ClipBlock::Collider,
+                            pumpkin_world::clip::ClipFluid::None,
+                        ),
+                    )
+                    .is_miss
+                    {
+                        visible_points += 1;
+                    }
+
+                    total_points += 1;
+                    m += step_z;
+                }
+                l += step_y;
+            }
+            k += step_x;
+        }
+
+        if total_points == 0 {
+            return 0.0;
+        }
+
+        visible_points as f32 / total_points as f32
+    }
+
+    #[tokio::test]
+    async fn exposure_matches_the_original_grid() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::world::BlockFlags;
+        use pumpkin_data::entity::EntityType;
+        use pumpkin_util::math::vector2::Vector2;
+        let dir = tempfile::tempdir()?;
+        let world = crate::entity::ai::test_support::world(&dir);
+        world.level.loaded_chunks.insert(
+            Vector2::new(0, 0),
+            pumpkin_world::chunk::ChunkData::empty_sync(0, 0),
+        );
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block_state(
+                    &BlockPos::new(x, 63, z),
+                    Block::STONE.default_state.id,
+                    BlockFlags::FORCE_STATE,
+                );
+            }
+        }
+        let center = Vector3::new(8., 64.0625, 8.);
+        let item = crate::entity::Entity::new(
+            world.clone(),
+            Vector3::new(5.5, 64., 4.5),
+            &EntityType::ITEM,
+        );
+        let chunks = super::ExplosionChunks::around(&world, center, 10.0);
+        assert_eq!(Explosion::calculate_exposure(&center, &item, &chunks), 0.5);
+        for id in [
+            Block::AIR.default_state.id,
+            Block::OAK_SLAB.default_state.id,
+            Block::GLASS.default_state.id,
+        ] {
+            world.set_block_state(&BlockPos::new(6, 64, 6), id, BlockFlags::FORCE_STATE);
+            chunks.next_pass();
+            for x in [4.5, 5., 5.79, 5.9999999999, 6.1, 7.5, 8.] {
+                for y in [63.999999999, 64., 64.000000001, 64.5, 65.125] {
+                    item.set_pos(Vector3::new(x, y, 5.5));
+                    for target in [center, Vector3::new(8., 64., 8.), Vector3::new(2., 63., 2.)] {
+                        assert_eq!(
+                            Explosion::calculate_exposure(&target, &item, &chunks),
+                            original_exposure(&target, &item, &chunks),
+                            "x={x} y={y} target={target:?}"
+                        );
+                    }
+                }
+            }
+        }
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn tnt_minecart_rail_protection_covers_every_rail_type() {
@@ -1251,6 +1559,59 @@ mod tests {
                 );
             }
         }
+        let center = Vector3::new(0.0, 64.0, 0.0);
+        let blast = Explosion::new(4.0, center, BlockInteraction::Destroy);
+        let chunks = super::ExplosionChunks::around(&world, center, blast.search_radius());
+        assert!(chunks.empty_sections(center.y, blast.search_radius()));
+        let start = Vector3::new(-1.5, 63.5, 0.5);
+        assert!(Explosion::open_exposure(&chunks, center, start, start));
+        assert!(blast.get_blocks_to_destroy(&world, &chunks).is_empty());
+        // Negative chunk, across the vertical section boundary.
+        let obstacle = BlockPos::new(-1, 63, 0);
+        world.set_block_state(
+            &obstacle,
+            Block::GLASS.default_state.id,
+            BlockFlags::FORCE_STATE,
+        );
+        assert!(!chunks.empty_sections(center.y, blast.search_radius()));
+        chunks.next_pass();
+        assert!(!Explosion::open_exposure(&chunks, center, start, start));
+        assert!(
+            blast
+                .get_blocks_to_destroy(&world, &chunks)
+                .contains(&obstacle)
+        );
+
+        let center = Vector3::new(0.0, 63.0625, 0.0);
+        let blast = Explosion::new(4.0, center, BlockInteraction::Destroy);
+        let chunks = super::ExplosionChunks::around(&world, center, blast.search_radius());
+        // The glass at y=63 blocks the upper hemisphere even though the
+        // origin lies in another chunk.
+        assert!(!chunks.open_above(63, 73));
+        world.set_block_state(
+            &obstacle,
+            Block::AIR.default_state.id,
+            BlockFlags::FORCE_STATE,
+        );
+        for x in -2..=2 {
+            for z in -2..=2 {
+                world.set_block_state(
+                    &BlockPos::new(x, 62, z),
+                    Block::STONE.default_state.id,
+                    BlockFlags::FORCE_STATE,
+                );
+            }
+        }
+        assert!(chunks.open_above(63, 73));
+        let mut draws = 0;
+        let optimized = blast.exploded_positions(&world, &chunks, || {
+            draws += 1;
+            0.5
+        });
+        assert_eq!(draws, 1352);
+        assert!(!optimized.is_empty());
+        assert_eq!(optimized, stepwise_positions(&blast, &world, || 0.5));
+
         // A deterministic mix of air, weak, strong and fluid blocks, rails included.
         let palette = [
             Block::AIR.default_state.id,
@@ -1312,8 +1673,25 @@ mod tests {
                     &pumpkin_data::entity::EntityType::ZOMBIE,
                 );
                 chunks.next_pass();
+                for end in [
+                    center,
+                    at,
+                    Vector3::new(0., 64., 0.),
+                    Vector3::new(at.x, 70., at.z),
+                ] {
+                    let ctx = pumpkin_world::clip::ClipContext::new(
+                        at,
+                        end,
+                        pumpkin_world::clip::ClipBlock::Collider,
+                        pumpkin_world::clip::ClipFluid::None,
+                    );
+                    assert_eq!(
+                        Explosion::occluded(&chunks, at, end),
+                        !pumpkin_world::clip::clip(&chunks, &ctx).is_miss
+                    );
+                }
                 let through_cache = Explosion::calculate_exposure(&center, &body, &chunks);
-                let through_world = Explosion::calculate_exposure(&center, &body, world.as_ref());
+                let through_world = original_exposure(&center, &body, world.as_ref());
                 assert_eq!(
                     through_cache.to_bits(),
                     through_world.to_bits(),

@@ -863,6 +863,9 @@ impl World {
     }
 
     pub async fn shutdown(&self) {
+        if self.level.fixed_window {
+            self.level.light_engine.finish_queued(&self.level);
+        }
         self.save_forced_chunks().await;
         self.save_raids().await;
         let entities = self.entities.load_full();
@@ -2121,14 +2124,20 @@ impl World {
         let level_for_entities = self.level.clone();
 
         let t_entities = std::time::Instant::now();
+        // In the pinned window no chunk unloads during a tick. Avoid a
+        // DashMap lookup per entity once the active set is fully resident.
+        let resident = level_for_entities.fixed_window
+            && active_chunks
+                .iter()
+                .all(|pos| level_for_entities.is_chunk_loaded(pos));
         let tickable: Vec<_> = entities_to_tick
-            .par_iter()
+            .iter()
             .filter_map(|entity| {
                 let entity_chunk = entity.get_entity().chunk_pos.load();
                 if !active_chunks.contains(&entity_chunk) {
                     return None;
                 }
-                if !level_for_entities.is_chunk_loaded(&entity_chunk) {
+                if !resident && !level_for_entities.is_chunk_loaded(&entity_chunk) {
                     return None;
                 }
                 Some((entity, entity_chunk))
@@ -5619,8 +5628,23 @@ impl World {
 
     // Gets all entities at a Box
     pub fn get_all_at_box(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
+        self.filtered_at_box(aabb, |_| true)
+    }
+
+    /// Dropped items inherit `is_collidable=false`. Exclude them before
+    /// sorting, intersecting boxes and cloning handles. Keep them in all
+    /// pickup, merge, explosion, and command queries.
+    pub(crate) fn collision_candidates(&self, aabb: &BoundingBox) -> Vec<Arc<dyn EntityBase>> {
+        self.filtered_at_box(aabb, |kind| kind != &EntityType::ITEM)
+    }
+
+    fn filtered_at_box(
+        &self,
+        aabb: &BoundingBox,
+        matches: impl Fn(&'static EntityType) -> bool,
+    ) -> Vec<Arc<dyn EntityBase>> {
         self.entity_index
-            .query(self.entities.load_full(), *aabb)
+            .query_types(self.entities.load_full(), *aabb, matches)
             .chain(
                 self.entity_index
                     .query_players(self.players.load_full(), *aabb)

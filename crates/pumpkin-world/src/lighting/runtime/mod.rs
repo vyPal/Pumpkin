@@ -20,6 +20,9 @@ mod tests;
 /// empties the queues; `ThreadedLevelLightEngine` does that on the light thread.
 /// Leftover is visible as delayed shadows after mining, placing, or a chunk-border sky refill.
 const LIGHT_UPDATES_PER_PASS: i32 = 16_384;
+// The S31 runs lighting on the simulation thread. A 16k flood after a
+// crater can occupy most of a second. Leave pending work in the queues.
+const FIXED_WINDOW_UPDATES: i32 = 256;
 
 /// Vanilla `LightEngine.MIN_QUEUE_SIZE`, what `blockNodesToCheck` trims back to.
 const SEEN_RETAINED_CAPACITY: usize = 512;
@@ -127,12 +130,30 @@ impl DynamicLightEngine {
     /// Vanilla `LightEngine.runLightUpdates`. One budgeted slice per tick so a sky
     /// refill into newly loaded chunks cannot dump the leftover onto the first `setBlock`.
     pub fn drain_queued(&self, level: &Arc<Level>) {
+        self.drain_slice(
+            level,
+            if level.fixed_window {
+                FIXED_WINDOW_UPDATES
+            } else {
+                LIGHT_UPDATES_PER_PASS
+            },
+        );
+    }
+
+    /// After ticks have stopped, settle any deferred light before saving
+    /// the fixed chunks. No new player edits can enter the queue here.
+    pub fn finish_queued(&self, level: &Arc<Level>) {
+        while !self.queues_empty() {
+            self.drain_slice(level, LIGHT_UPDATES_PER_PASS);
+        }
+    }
+
+    fn drain_slice(&self, level: &Arc<Level>, mut budget: i32) {
         if !self.queues_empty() {
             let mut seen = self
                 .propagate_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let mut budget = LIGHT_UPDATES_PER_PASS;
             // One cursor for the whole pass: consecutive queue entries almost always
             // sit in the same chunk, so the hit rate climbs well beyond what a single
             // operation on its own could reach.
