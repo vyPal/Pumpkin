@@ -137,6 +137,13 @@ impl Schedule {
 // TODO: more events fire during entity ticks, e.g. `GenericGameEvent` from movement emission
 // and the damage and explosion events.
 #[must_use]
+#[cfg_attr(
+    not(test),
+    expect(
+        clippy::missing_const_for_fn,
+        reason = "The test build uses a shared manager behind Arc and requires a non-const lookup"
+    )
+)]
 pub fn plugins_observe_entity_ticks(server: &Server) -> bool {
     let plugins = &server.plugin_manager;
     plugins.has_handlers::<EntityTargetEvent>()

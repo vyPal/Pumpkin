@@ -15,10 +15,7 @@ use crate::logging::{
 use crate::net::java::JavaClient;
 use crate::net::java::pending::PendingConnection;
 use crate::net::{ClientPlatform, DisconnectReason, PacketHandlerResult, PacketRateLimiter};
-use crate::plugin::loader::PluginLoader;
-use crate::plugin::server::server_command::ServerCommandEvent;
 use crate::server::{Server, ticker::Ticker};
-use plugin::server::server_load::{LoadType, ServerLoadEvent};
 use pumpkin_config::{AdvancedConfiguration, BasicConfiguration, TelemetryConfig};
 use pumpkin_util::text::TextComponent;
 use pumpkin_util::text::color::{Color, NamedColor};
@@ -53,6 +50,11 @@ pub mod error;
 pub mod item;
 pub mod logging;
 pub mod net;
+// Only upstream test fixtures need registration and the host API.
+#[cfg(test)]
+pub mod plugin;
+#[cfg(not(test))]
+#[path = "plugin/s31.rs"]
 pub mod plugin;
 pub mod server;
 pub mod world;
@@ -303,15 +305,11 @@ pub struct PumpkinServer {
 }
 
 impl PumpkinServer {
-    pub fn log_info(&self, message: &str) {
-        tracing::info!(target: "plugin", "{}", message);
-    }
     pub async fn new(
         basic_config: BasicConfiguration,
         advanced_config: AdvancedConfiguration,
         telemetry_config: TelemetryConfig,
         vanilla_data: VanillaData,
-        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
         standalone: bool,
     ) -> Result<Self, ServerSetupError> {
         if advanced_config.networking.java.online_mode
@@ -327,7 +325,8 @@ impl PumpkinServer {
             advanced_config,
             telemetry_config,
             vanilla_data,
-            plugin_loaders,
+            #[cfg(test)]
+            Vec::new(),
         )
         .await?;
 
@@ -382,40 +381,6 @@ impl PumpkinServer {
         })
     }
 
-    pub async fn init_plugins(&self) -> std::time::Duration {
-        if !self.server.advanced_config.plugins.enabled {
-            info!("Plugin system is disabled in configuration.");
-            return std::time::Duration::ZERO;
-        }
-
-        let duration = match self.server.plugin_manager.load_plugins(&self.server).await {
-            Ok(duration) => duration,
-            Err(err) => {
-                error!("{err}");
-                std::time::Duration::ZERO
-            }
-        };
-
-        if self.server.advanced_config.plugins.hot_reload {
-            if let Err(err) = self.server.plugin_manager.start_watcher(&self.server).await {
-                error!("Failed to start plugin hot-reloading watcher: {err}");
-            } else {
-                info!("Plugin hot-reloading watcher started from configuration.");
-            }
-        }
-
-        duration
-    }
-
-    pub async fn unload_plugins(&self) {
-        self.server.plugin_manager.stop_watcher().await;
-        if let Err(err) = self.server.plugin_manager.unload_all_plugins().await {
-            error!("Error unloading plugins: {err}");
-        } else {
-            info!("All plugins unloaded successfully");
-        }
-    }
-
     pub async fn start(&self) {
         // Console input belongs to the process, so an embedded server leaves it to the host
         if self.standalone
@@ -436,11 +401,6 @@ impl PumpkinServer {
 
         let tasks = Arc::new(TaskTracker::new());
         let mut master_client_id: u64 = 0;
-
-        self.server
-            .plugin_manager
-            .fire(&self.server, ServerLoadEvent::new(LoadType::Startup))
-            .await;
 
         self.server.management_hub.broadcast_server_started();
 
@@ -489,8 +449,7 @@ impl PumpkinServer {
         }
     }
 
-    /// Saves every player, kicks them, waits for their connection `tasks` to end, then unloads
-    /// plugins and saves the worlds.
+    /// Saves every player, kicks them, waits for their connection `tasks` to end, then saves the worlds.
     pub async fn shutdown(&self, tasks: &TaskTracker) {
         self.server.close_admission();
 
@@ -520,8 +479,6 @@ impl PumpkinServer {
 
         tasks.close();
         tasks.wait().await;
-
-        self.unload_plugins().await;
 
         info!("Starting save.");
 
@@ -632,14 +589,10 @@ fn setup_stdin_console(server: &Arc<Server>) {
             let Some(command) = command else {
                 break;
             };
-            let mut event = ServerCommandEvent::new(command.clone());
-            event = server_clone.plugin_manager.fire(&server_clone, event).await;
-            if !event.cancelled {
-                server_clone.command_dispatcher.load().handle_command(
-                    &command::CommandSender::Console.into_source(&server_clone),
-                    command.as_str(),
-                );
-            }
+            server_clone.command_dispatcher.load().handle_command(
+                &command::CommandSender::Console.into_source(&server_clone),
+                command.as_str(),
+            );
         }
     });
 }
@@ -704,14 +657,10 @@ fn setup_console(mut rl: Editor<PumpkinCommandCompleter, FileHistory>, server: A
             };
 
             if let Some(line) = result {
-                let mut event = ServerCommandEvent::new(line.clone());
-                event = server.plugin_manager.fire(&server, event).await;
-                if !event.cancelled {
-                    server.command_dispatcher.load().handle_command(
-                        &command::CommandSender::Console.into_source(&server),
-                        &line,
-                    );
-                }
+                server
+                    .command_dispatcher
+                    .load()
+                    .handle_command(&command::CommandSender::Console.into_source(&server), &line);
                 let _ = tx_reply.send(1).await;
             } else {
                 break;

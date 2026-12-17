@@ -6,7 +6,6 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
-# Required to expose pumpkin plugin API
 [lib]
 doctest = false
 
@@ -40,7 +39,6 @@ tokio = { workspace = true, features = [
 ] }
 thiserror.workspace = true
 futures.workspace = true
-notify.workspace = true
 
 # config
 serde.workspace = true
@@ -84,7 +82,6 @@ tracing-subscriber.workspace = true
 
 time = { workspace = true, features = ["parsing", "macros", "local-offset"] }
 
-# plugins
 rustc-hash.workspace = true
 
 # Task handling
@@ -108,6 +105,8 @@ xxhash-rust.workspace = true
 libc = { workspace = true }
 
 [dev-dependencies]
+# Only upstream test fixtures still build the plugin host.
+notify.workspace = true
 futures = { workspace = true, features = ["async-await"] }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }

@@ -6,10 +6,7 @@ use pumpkin_protocol::{
 
 use std::sync::Arc;
 
-use crate::{
-    net::java::pending::PendingConnection, plugin::server::list_ping::ServerListPingEvent,
-    server::Server,
-};
+use crate::{net::java::pending::PendingConnection, server::Server};
 use tracing::debug;
 
 impl PendingConnection {
@@ -23,45 +20,11 @@ impl PendingConnection {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .get_status_response(client_version.protocol_version())
         };
-        // Show translated versions as compatible in the server list.
-        let client_protocol = client_version.protocol_version();
-        if client_protocol >= 0
-            && server
-                .plugin_manager
-                .java_versions
-                .admits_protocol(client_protocol as u32)
-            && let Some(version) = &mut status_response.version
-        {
-            version.protocol = client_protocol as u32;
-        }
-
-        let (max_players, num_players) = status_response
-            .players
-            .as_ref()
-            .map_or((0, 0), |players| (players.max, players.online));
-
-        let mut event = ServerListPingEvent::new(
-            self.server_address.clone(),
-            self.address,
-            status_response.description.clone(),
-            max_players,
-            num_players,
-            status_response.favicon.clone(),
-        );
-        event = server.plugin_manager.fire(server, event).await;
-
-        status_response.description = event.motd;
-        status_response.favicon = event.favicon;
-        if let Some(players) = &mut status_response.players {
-            players.max = event.max_players;
-            players.online = event.num_players;
-        } else {
-            status_response.players = Some(Players {
-                max: event.max_players,
-                online: event.num_players,
-                sample: vec![],
-            });
-        }
+        status_response.players.get_or_insert_with(|| Players {
+            max: 0,
+            online: 0,
+            sample: vec![],
+        });
 
         let status_json = serde_json::to_string(&status_response).unwrap_or_default();
         self.send_packet_now(&CStatusResponse::new(status_json))

@@ -41,8 +41,6 @@ mod pardon;
 mod pardonip;
 mod particle;
 mod playsound;
-mod plugin;
-mod plugins;
 mod posteffect;
 mod pumpkin;
 mod raid;
@@ -166,8 +164,6 @@ pub fn default_dispatcher(
     raid::register(&mut dispatcher, registry);
     deop::register(&mut dispatcher, registry);
     kick::register(&mut dispatcher, registry);
-    plugin::register(&mut dispatcher, registry);
-    plugins::register(&mut dispatcher, registry);
     ban::register(&mut dispatcher, registry);
     banip::register(&mut dispatcher, registry);
     pardon::register(&mut dispatcher, registry);

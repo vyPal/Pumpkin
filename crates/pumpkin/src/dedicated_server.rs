@@ -79,7 +79,6 @@ pub async fn run(options: DedicatedServerOptions) {
         config.advanced,
         config.telemetry,
         vanilla_data,
-        Vec::new(),
         true,
     )
     .await
@@ -87,12 +86,8 @@ pub async fn run(options: DedicatedServerOptions) {
         tracing::error!("{error}");
         exit(1);
     });
-    let plugin_wait_time = pumpkin_server.init_plugins().await;
 
-    let time_elapsed = time
-        .elapsed()
-        .saturating_sub(plugin_wait_time)
-        .saturating_sub(upgrade_time);
+    let time_elapsed = time.elapsed().saturating_sub(upgrade_time);
 
     info!(
         "Started server; took {}",

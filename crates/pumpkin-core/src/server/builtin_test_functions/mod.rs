@@ -22,6 +22,7 @@ mod ghast;
 mod goat;
 mod golems;
 mod lamps_bulbs_and_noteblocks_extended;
+#[cfg(test)]
 mod leashed_bucket;
 mod loot_tables;
 mod note_and_comparators;
@@ -37,9 +38,11 @@ mod redstone_lamps_and_bulbs;
 mod redstone_logic_circuits;
 mod redstone_wire_and_power;
 mod scaffolding;
+#[cfg(test)]
 mod sheep_shearing;
 mod sign_authorization;
 mod simulated_player;
+#[cfg(test)]
 mod snow_golem_interaction;
 mod target_and_projectiles;
 mod tripwire;
@@ -47,17 +50,22 @@ mod vindicator;
 mod walls_stairs_and_shapes;
 mod world_interaction;
 
-use std::sync::{Arc, Once};
+#[cfg(test)]
+use std::sync::Arc;
+use std::sync::Once;
 
 use pumpkin_gametest::register_test_function;
 
+#[cfg(test)]
 use crate::plugin::{EventRwHandler, Payload, PluginManager, api::events::EventPriority};
 
+#[cfg(test)]
 struct TestEventHandlers<'a> {
     manager: &'a PluginManager,
     source: String,
 }
 
+#[cfg(test)]
 impl<'a> TestEventHandlers<'a> {
     fn new(manager: &'a PluginManager, entity_id: i32) -> Self {
         Self {
@@ -72,6 +80,7 @@ impl<'a> TestEventHandlers<'a> {
     }
 }
 
+#[cfg(test)]
 impl Drop for TestEventHandlers<'_> {
     fn drop(&mut self) {
         self.manager.unregister_handlers(&self.source);
@@ -100,6 +109,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:vindicator_without_johnny_name_leaves_mobs_alone", vindicator::test_vindicator_without_johnny_name_leaves_mobs_alone);
         register_test_function("pumpkin:vindicator_ignores_baby_villager", vindicator::test_vindicator_ignores_baby_villager);
         register_test_function("pumpkin:vindicator_ignores_dropped_items", vindicator::test_vindicator_ignores_dropped_items);
+        #[cfg(test)]
         register_test_function("pumpkin:shearing_tool_loot_and_item_events", sheep_shearing::test_shearing_tool_loot_and_item_events);
         register_test_function("pumpkin:sign_authorization_click_commands_and_applicators", sign_authorization::test_sign_authorization_click_commands_and_applicators);
         register_test_function("pumpkin:block_tuning_and_invert", block_tuning_and_invert::test_block_tuning_and_invert);
@@ -115,7 +125,9 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:world_block_use_and_break", world_interaction::test_world_block_use_and_break);
         register_test_function("pumpkin:shulker_box_open_blocked", world_interaction::test_shulker_box_open_blocked);
         register_test_function("pumpkin:sleep_skips_daytime_thunderstorm", world_interaction::test_sleep_skips_daytime_thunderstorm);
+        #[cfg(test)]
         register_test_function("pumpkin:leashed_bucket_pickup_respects_unleash", leashed_bucket::test_leashed_bucket_pickup_respects_unleash);
+        #[cfg(test)]
         register_test_function("pumpkin:leashed_bucket_pickup_cancelled_unleash", leashed_bucket::test_leashed_bucket_pickup_cancelled_unleash);
         register_test_function("pumpkin:redstone_torch_inverter", redstone_gates::test_redstone_torch_inverter);
         register_test_function("pumpkin:redstone_repeater_delay", redstone_gates::test_redstone_repeater_delay);
@@ -157,6 +169,7 @@ pub fn ensure_builtin_test_functions_registered() {
         register_test_function("pumpkin:tripwire_entity_collision", tripwire::test_tripwire_entity_collision);
         register_test_function("pumpkin:snow_golem_pattern_spawns", golems::test_snow_golem_pattern_spawns);
         register_test_function("pumpkin:snow_golem_snow_trail_support", golems::test_snow_golem_snow_trail_support);
+        #[cfg(test)]
         register_test_function("pumpkin:snow_golem_shearing_leash_and_snow_formation", snow_golem_interaction::test_snow_golem_shearing_leash_and_snow_formation);
         register_test_function("pumpkin:iron_golem_pattern_spawns", golems::test_iron_golem_pattern_spawns);
         register_test_function("pumpkin:wither_pattern_spawns", golems::test_wither_pattern_spawns);

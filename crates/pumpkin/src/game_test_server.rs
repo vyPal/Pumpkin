@@ -131,7 +131,6 @@ pub async fn run(options: GameTestOptions) -> Result<(), String> {
             ..Default::default()
         },
         VanillaData::load(),
-        Vec::new(),
     )
     .await
     .map_err(|error| format!("Failed to start GameTest server: {error}"))?;

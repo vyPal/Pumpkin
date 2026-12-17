@@ -8,10 +8,9 @@ use crate::entity::NBTStorage;
 use crate::entity::player::simulated_player::SimulatedPlayer;
 use crate::item::registry::ItemRegistry;
 use crate::net::{ClientPlatform, DisconnectReason, EncryptionError, GameProfile, PlayerConfig};
-use crate::plugin::PluginManager;
-use crate::plugin::loader::PluginLoader;
 use crate::plugin::player::player_login::PlayerLoginEvent;
-use crate::plugin::server::server_broadcast::ServerBroadcastEvent;
+#[cfg(test)]
+use crate::plugin::{PluginManager, loader::PluginLoader};
 use crate::server::tick_rate_manager::ServerTickRateManager;
 use crate::world::WorldPortal;
 use crate::world::custom_bossbar::CustomBossbars;
@@ -87,8 +86,10 @@ pub struct Server {
 
     pub data: VanillaData,
 
-    /// Plugin manager
+    #[cfg(test)]
     pub plugin_manager: Arc<PluginManager>,
+    #[cfg(not(test))]
+    pub(crate) plugin_manager: crate::plugin::NoPlugins,
 
     /// Permission manager for the server.
     pub permission_manager: Arc<PermissionManager>,
@@ -181,15 +182,18 @@ pub struct Server {
 
 impl Server {
     #[expect(clippy::too_many_lines)]
+    #[expect(
+        clippy::unused_async,
+        reason = "Keep the upstream async constructor signature without awaiting plugin startup"
+    )]
     pub async fn new(
         basic_config: BasicConfiguration,
         advanced_config: AdvancedConfiguration,
         telemetry_config: TelemetryConfig,
         vanilla_data: VanillaData,
-        plugin_loaders: Vec<Arc<dyn PluginLoader>>,
+        #[cfg(test)] plugin_loaders: Vec<Arc<dyn PluginLoader>>,
     ) -> Result<Arc<Self>, WorldInfoError> {
         let permission_manager = Arc::new(PermissionManager::new());
-        // First register the default commands. After that, plugins can put in their own.
         let command_dispatcher = ArcSwap::from_pointee(default_dispatcher(
             &permission_manager,
             &advanced_config.commands,
@@ -262,7 +266,7 @@ impl Server {
             advanced_config.player_data.save_player_data,
         );
         let advancement_manager = Arc::new(AdvancementManager::new(
-            players_dir.clone(),
+            players_dir,
             advanced_config.advancement.enabled,
             advanced_config.advancement.save_advancements,
         ));
@@ -319,7 +323,10 @@ impl Server {
             advanced_config,
             telemetry_config,
             data: vanilla_data,
+            #[cfg(test)]
             plugin_manager: Arc::new(PluginManager::new(plugin_loaders)),
+            #[cfg(not(test))]
+            plugin_manager: crate::plugin::NoPlugins,
             permission_manager,
             container_id: 0.into(),
             recipe_manager: Arc::new(recipe::RecipeManager::new()),
@@ -401,16 +408,6 @@ impl Server {
             level.world_portal.store(Arc::new(Some(portal)));
             world.attach_level_hooks();
             worlds_vec.push(world);
-        }
-
-        for world in &worlds_vec {
-            let mut world_init_event =
-                crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
-            world_init_event = server.plugin_manager.fire(&server, world_init_event).await;
-
-            let mut world_load_event =
-                crate::plugin::api::events::world::world_load::WorldLoadEvent::new(world.clone());
-            world_load_event = server.plugin_manager.fire(&server, world_load_event).await;
         }
 
         server.worlds.store(Arc::new(worlds_vec));
@@ -546,9 +543,6 @@ impl Server {
             new_worlds.push(world.clone());
             new_worlds
         });
-        let event =
-            crate::plugin::api::events::world::world_init::WorldInitEvent::new(world.clone());
-        self.plugin_manager.fire_blocking(self, event);
         world
     }
 
@@ -1065,8 +1059,7 @@ impl Server {
 
     /// Broadcasts a message to all worlds.
     ///
-    /// Returns the message and sender that plugins accepted, or [`None`] if a
-    /// plugin cancelled the broadcast through [`ServerBroadcastEvent`].
+    /// Returns the broadcast message and sender.
     pub fn broadcast_message(
         self: &Arc<Self>,
         message: &TextComponent,
@@ -1074,15 +1067,10 @@ impl Server {
         chat_type: u8,
         target_name: Option<&TextComponent>,
     ) -> Option<(TextComponent, TextComponent)> {
-        let mut event = ServerBroadcastEvent::new(message.clone(), sender_name.clone());
-        event = self.plugin_manager.fire_blocking(self, event);
-        if event.cancelled {
-            return None;
-        }
         for world in self.worlds.load().iter() {
-            world.broadcast_message(&event.message, &event.sender, chat_type, target_name);
+            world.broadcast_message(message, sender_name, chat_type, target_name);
         }
-        Some((event.message, event.sender))
+        Some((message.clone(), sender_name.clone()))
     }
 
     pub fn broadcast_chat_message(
@@ -1448,7 +1436,6 @@ impl Server {
             .datapack_manager
             .execute_function(self, &source, "#minecraft:tick");
 
-        self.plugin_manager.tick_loaders(self);
         self.scheduled_functions.tick(
             self,
             self.tick_count.load(std::sync::atomic::Ordering::Relaxed) as u64,
@@ -1553,44 +1540,6 @@ impl Server {
             .tick_times_nanos
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-    }
-
-    pub async fn register_service(self: &Arc<Self>, service_name: String) {
-        let service_event =
-            crate::plugin::api::events::server::service_register::ServiceRegisterEvent::new(
-                service_name,
-            );
-        self.plugin_manager.fire(self, service_event).await;
-    }
-
-    pub async fn unregister_service(self: &Arc<Self>, service_name: String) {
-        let service_event =
-            crate::plugin::api::events::server::service_unregister::ServiceUnregisterEvent::new(
-                service_name,
-            );
-        self.plugin_manager.fire(self, service_event).await;
-    }
-
-    pub async fn tab_complete(self: &Arc<Self>, buffer: String, completions: Vec<String>) {
-        let tab_event = crate::plugin::api::events::server::tab_complete::TabCompleteEvent::new(
-            buffer,
-            completions,
-        );
-        self.plugin_manager.fire(self, tab_event).await;
-    }
-
-    pub async fn enable_plugin(self: &Arc<Self>, plugin_name: String) {
-        let enable_event =
-            crate::plugin::api::events::server::plugin_enable::PluginEnableEvent::new(plugin_name);
-        self.plugin_manager.fire(self, enable_event).await;
-    }
-
-    pub async fn disable_plugin(self: &Arc<Self>, plugin_name: String) {
-        let disable_event =
-            crate::plugin::api::events::server::plugin_disable::PluginDisableEvent::new(
-                plugin_name,
-            );
-        self.plugin_manager.fire(self, disable_event).await;
     }
 }
 

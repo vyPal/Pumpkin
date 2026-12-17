@@ -1,11 +1,5 @@
-use crate::{
-    plugin::server::{
-        server_tick_end::ServerTickEndEvent, server_tick_start::ServerTickStartEvent,
-    },
-    server::Server,
-};
+use crate::server::Server;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tracing::{debug, warn};
 
@@ -84,13 +78,6 @@ impl Ticker {
 
             manager.tick();
 
-            let tick_number = server.tick_count.load(Ordering::Relaxed);
-            if server.plugin_manager.has_handlers::<ServerTickStartEvent>() {
-                server
-                    .plugin_manager
-                    .fire_blocking(server, ServerTickStartEvent::new(tick_number));
-            }
-
             let should_tick_game_tests = server.game_test_driver.has_work(server);
 
             if sprinting {
@@ -111,14 +98,6 @@ impl Ticker {
             }
 
             let tick_duration_nanos = elapsed_nanos(base) - tick_start_nanos;
-
-            let tick_number = server.tick_count.load(Ordering::Relaxed);
-            if server.plugin_manager.has_handlers::<ServerTickEndEvent>() {
-                server.plugin_manager.fire_blocking(
-                    server,
-                    ServerTickEndEvent::new(tick_number, tick_duration_nanos),
-                );
-            }
 
             server.update_tick_times(tick_duration_nanos);
 
