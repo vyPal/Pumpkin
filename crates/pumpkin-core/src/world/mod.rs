@@ -39,6 +39,7 @@ pub mod poi_scan;
 pub mod portal;
 pub mod raid;
 pub mod random_sequences;
+mod s31_ray;
 pub mod stopwatches;
 pub mod time;
 pub mod village_siege;
@@ -2155,7 +2156,10 @@ impl World {
         // Entities that can affect each other tick in list order; separate islands run in
         // parallel.
         let islands_config = &server.advanced_config.world.entity_islands;
-        let plan_islands = !needs_ordered_entity_ticks
+        // Single-worker S31 builds cannot benefit from the geometric reach
+        // analysis and partitioning. Keep the existing serial tick path.
+        let plan_islands = server.simulation_pool.current_num_threads() > 1
+            && !needs_ordered_entity_ticks
             && !entity_islands::plugins_observe_entity_ticks(server)
             && self
                 .island_schedule

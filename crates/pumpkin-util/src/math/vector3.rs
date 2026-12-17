@@ -627,9 +627,9 @@ impl<T: Math + Copy + Into<f64>> Vector3<T> {
         let y: f64 = self.y.into();
         let z: f64 = self.z.into();
         Vector3 {
-            x: x.floor() as i32,
-            y: y.floor() as i32,
-            z: z.floor() as i32,
+            x: super::floor_to_i32(x),
+            y: super::floor_to_i32(y),
+            z: super::floor_to_i32(z),
         }
     }
 
@@ -641,8 +641,8 @@ impl<T: Math + Copy + Into<f64>> Vector3<T> {
         let x: f64 = self.x.into();
         let z: f64 = self.z.into();
         Vector2 {
-            x: x.floor() as i32,
-            y: z.floor() as i32,
+            x: super::floor_to_i32(x),
+            y: super::floor_to_i32(z),
         }
     }
 }

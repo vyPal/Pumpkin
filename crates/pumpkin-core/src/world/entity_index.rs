@@ -14,9 +14,19 @@ type Registry = Vec<Arc<dyn EntityBase>>;
 type PlayerRegistry = Vec<Arc<Player>>;
 type Cell = [i32; 3];
 
-const CELL_SIZE: f64 = 4.0;
+// Four-block cells. Arithmetic right shift rounds toward negative infinity.
+// Out-of-range positions still take the original saturating division path.
+fn cell_coord(n: f64) -> i32 {
+    let exponent = (n.to_bits() >> 52) as u32 & 0x7ff;
+    // Division may round subnormals to zero. Preserve that at the origin.
+    if (1..1023 + 31).contains(&exponent) || n.to_bits() << 1 == 0 {
+        pumpkin_util::math::floor_to_i32(n) >> 2
+    } else {
+        (n / 4.0).floor() as i32
+    }
+}
 // This limits index allocation, not entity size or query coverage.
-const MAX_ENTITY_CELLS: u64 = 64;
+const MAX_ENTITY_CELLS: usize = 64;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct CellRange {
@@ -36,17 +46,18 @@ impl CellRange {
             return None;
         }
         Some(Self {
-            min: min.map(|n| (n / CELL_SIZE).floor() as i32),
-            max: max.map(|n| (n / CELL_SIZE).floor() as i32),
+            min: min.map(cell_coord),
+            max: max.map(cell_coord),
         })
     }
 
-    fn count(self) -> u64 {
+    fn count(self) -> usize {
         self.min
             .into_iter()
             .zip(self.max)
-            .fold(1u64, |count, (min, max)| {
-                count.saturating_mul((i64::from(max) - i64::from(min) + 1) as u64)
+            .fold(1usize, |count, (min, max)| {
+                let width = (max.abs_diff(min) as usize).saturating_add(1);
+                count.saturating_mul(width)
             })
     }
 
@@ -166,7 +177,7 @@ impl Index {
             return (0..self.types.len()).filter(matches).collect();
         };
         let mut slots: Vec<usize> = self.oversized.iter().copied().filter(matches).collect();
-        if range.count() <= self.cells.len() as u64 {
+        if range.count() <= self.cells.len() {
             for cell in range.cells() {
                 if let Some(members) = self.cells.get(&cell) {
                     slots.extend(members.iter().copied().filter(matches));
@@ -269,7 +280,7 @@ impl PlayerIndex {
             return (0..self.bounds.len()).collect();
         };
         let mut slots: Vec<usize> = self.oversized.clone();
-        if range.count() <= self.cells.len() as u64 {
+        if range.count() <= self.cells.len() {
             for cell in range.cells() {
                 if let Some(members) = self.cells.get(&cell) {
                     slots.extend(members.iter().copied());
@@ -520,6 +531,30 @@ mod tests {
     };
     use pumpkin_data::entity::EntityType;
     use pumpkin_util::math::vector3::Vector3;
+
+    #[test]
+    fn four_block_cells_match_division() {
+        for value in [
+            0.0_f64,
+            f64::MIN_POSITIVE,
+            0.001,
+            4.0,
+            8.0,
+            2147483648.0,
+            f64::INFINITY,
+        ] {
+            for n in [value.next_down(), value, value.next_up()] {
+                for v in [n, -n] {
+                    assert_eq!(cell_coord(v), (v / 4.0).floor() as i32);
+                }
+            }
+        }
+        let huge = CellRange {
+            min: [i32::MIN; 3],
+            max: [i32::MAX; 3],
+        };
+        assert_eq!(huge.count(), usize::MAX);
+    }
 
     fn ids(world: &super::super::World, area: &BoundingBox) -> Vec<i32> {
         world

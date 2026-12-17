@@ -574,6 +574,7 @@ impl<'a> Explosion<'a> {
         };
         blocks.next_pass();
 
+        let origin = super::s31_ray::Origin::new(self.pos);
         for x in 0..16 {
             for y in 0..16 {
                 for z in 0..16 {
@@ -581,26 +582,13 @@ impl<'a> Explosion<'a> {
                         continue;
                     }
 
-                    let mut dir_x = f64::from(x) / 7.5 - 1.0;
-                    let mut dir_y = f64::from(y) / 7.5 - 1.0;
-                    let mut dir_z = f64::from(z) / 7.5 - 1.0;
-
-                    let length = (dir_x * dir_x + dir_y * dir_y + dir_z * dir_z).sqrt();
-                    dir_x /= length;
-                    dir_y /= length;
-                    dir_z /= length;
-
-                    let mut pos_x = self.pos.x;
-                    let mut pos_y = self.pos.y;
-                    let mut pos_z = self.pos.z;
-
+                    let mut ray = origin.ray(x, y, z);
+                    let mut block_pos = origin.base;
                     let random_val = ray_roll();
                     let mut h = self.power * random_val.mul_add(0.6, 0.7);
                     let mut cell: Option<RayCell> = None;
 
                     while h > 0.0 {
-                        let block_pos = BlockPos::floored(pos_x, pos_y, pos_z);
-
                         if !world.is_in_build_limit(block_pos) {
                             break;
                         }
@@ -627,10 +615,10 @@ impl<'a> Explosion<'a> {
                             }
                         }
 
-                        pos_x += dir_x * 0.3;
-                        pos_y += dir_y * 0.3;
-                        pos_z += dir_z * 0.3;
                         h -= 0.225_000_01;
+                        if h > 0.0 {
+                            block_pos = ray.advance();
+                        }
                     }
                 }
             }

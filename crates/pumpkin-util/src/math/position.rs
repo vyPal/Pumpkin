@@ -437,9 +437,9 @@ impl BlockPos {
     #[must_use]
     pub const fn floored(x: f64, y: f64, z: f64) -> Self {
         Self(Vector3::new(
-            x.floor() as i32,
-            y.floor() as i32,
-            z.floor() as i32,
+            super::floor_to_i32(x),
+            super::floor_to_i32(y),
+            super::floor_to_i32(z),
         ))
     }
 
@@ -453,9 +453,9 @@ impl BlockPos {
     #[must_use]
     pub const fn floored_v(pos: Vector3<f64>) -> Self {
         Self(Vector3::new(
-            pos.x.floor() as i32,
-            pos.y.floor() as i32,
-            pos.z.floor() as i32,
+            super::floor_to_i32(pos.x),
+            super::floor_to_i32(pos.y),
+            super::floor_to_i32(pos.z),
         ))
     }
 

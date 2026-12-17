@@ -519,8 +519,12 @@ impl ItemEntity {
     fn should_tick_move(&self, move_velo: Vector3<f64>) -> bool {
         let entity = &self.entity;
 
+        // Below 2^-9 on both axes, x² + z² < 2^-17 < 1e-5.
+        // Test the two exponent fields before doing soft-double arithmetic.
+        let small = |v: f64| ((v.to_bits() >> 52) as u32 & 0x7ff) < 1023 - 9;
         !entity.on_ground.load(Ordering::SeqCst)
-            || move_velo.horizontal_length_squared() > 1.0e-5
+            || (!(small(move_velo.x) && small(move_velo.z))
+                && move_velo.horizontal_length_squared() > 1.0e-5)
             || entity
                 .tick_count
                 .load(Ordering::Relaxed)
@@ -529,11 +533,67 @@ impl ItemEntity {
                 == 0
     }
 
-    fn move_and_apply_friction(&self, caller: &dyn EntityBase, move_velo: Vector3<f64>) {
+    fn tick_item(&self, caller: &dyn EntityBase) {
+        let entity = &self.entity;
+        if self
+            .item_stack
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_empty()
+        {
+            entity.remove();
+            return;
+        }
+
+        // Vanilla `super.tick()`: `xo/yo/zo`, fluids, fire, portals and the void.
+        let previous_block = entity.block_pos.load();
+        entity.update_last_pos();
+        let dry_air = entity.base_tick_inner(caller, true);
+        if entity.removed.load(Ordering::SeqCst) {
+            return;
+        }
+
+        self.decrement_pickup_delay();
+
+        let original_velo = entity.velocity.load();
+        let mut move_velo = self.apply_fluid_drag_or_gravity(original_velo);
+        entity.velocity.store(move_velo);
+        if dry_air {
+            entity.no_physics.store(false, Relaxed);
+        } else {
+            self.update_no_physics_and_push_out();
+            move_velo = entity.velocity.load();
+        }
+
+        let moving = self.should_tick_move(move_velo);
+        let still_dry = if moving {
+            self.move_and_apply_friction(caller, move_velo, dry_air)
+        } else {
+            dry_air
+        };
+
+        // Without movement, dry air is unchanged and the only velocity
+        // change was gravity (0.04), below the 0.1 sync threshold.
+        if self.process_age_and_merge(previous_block) && (moving || !still_dry) {
+            self.mark_needs_sync(caller, original_velo, still_dry);
+        }
+    }
+
+    fn move_and_apply_friction(
+        &self,
+        caller: &dyn EntityBase,
+        move_velo: Vector3<f64>,
+        dry_air: bool,
+    ) -> bool {
         let entity = &self.entity;
 
         entity.move_entity(caller, move_velo);
-        entity.tick_block_collisions(caller);
+        // Recheck the *new* box. Only air means no inside effects and no
+        // new fluid contact. Wet items still need their exit transition.
+        let still_dry = dry_air && entity.item_in_air();
+        if !still_dry {
+            entity.tick_block_collisions(caller);
+        }
 
         // air drag
         let air_drag = 0.98;
@@ -554,16 +614,15 @@ impl ItemEntity {
         }
 
         entity.velocity.store(velo);
+        still_dry
     }
 
-    fn process_age_and_merge(&self) -> bool {
+    fn process_age_and_merge(&self, previous_block: BlockPos) -> bool {
         let entity = &self.entity;
 
         // merge rate on `tickCount`: 2 while the item changes block cell, else 40.
-        let moved =
-            BlockPos::floored_v(entity.last_pos.load()) != BlockPos::floored_v(entity.pos.load());
-        let rate = if moved { 2 } else { 40 };
-        if entity.tick_count.load(Ordering::Relaxed) % rate == 0 {
+        let tick = entity.tick_count.load(Relaxed);
+        if tick % 40 == 0 || (tick % 2 == 0 && previous_block != entity.block_pos.load()) {
             self.merge_with_neighbours();
             if entity.removed.load(Ordering::SeqCst) {
                 return false;
@@ -592,12 +651,17 @@ impl ItemEntity {
     }
 
     /// Vanilla `ItemEntity.tick` `needsSync`: fluid contact or velocity change.
-    fn mark_needs_sync(&self, caller: &dyn EntityBase, original_velo: Vector3<f64>) {
+    fn mark_needs_sync(
+        &self,
+        caller: &dyn EntityBase,
+        original_velo: Vector3<f64>,
+        still_dry: bool,
+    ) {
         let entity = &self.entity;
 
         // Vanilla runs `updateFluidInteraction` again here, but the fluid damage only
         // comes from the block effects, so it must not be applied a second time.
-        let in_fluid = !entity.update_fluid_interaction(caller).is_empty();
+        let in_fluid = !still_dry && !entity.update_fluid_interaction(caller).is_empty();
 
         if in_fluid || entity.velocity.load().sub(&original_velo).length_squared() > 0.01 {
             entity.velocity_dirty.store(true, Ordering::SeqCst);
@@ -655,42 +719,8 @@ impl EntityBase for ItemEntity {
         Some(reach)
     }
 
-    fn tick(&self, caller: &dyn EntityBase, server: &Server) {
-        let entity = &self.entity;
-        if self
-            .item_stack
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .is_empty()
-        {
-            entity.remove();
-            return;
-        }
-
-        // Vanilla `super.tick()`: `xo/yo/zo`, fluids, fire, portals and the void.
-        entity.tick(caller, server);
-        if entity.removed.load(Ordering::SeqCst) {
-            return;
-        }
-
-        self.decrement_pickup_delay();
-
-        let original_velo = entity.velocity.load();
-        entity
-            .velocity
-            .store(self.apply_fluid_drag_or_gravity(original_velo));
-
-        self.update_no_physics_and_push_out();
-
-        let move_velo = entity.velocity.load(); // In case push_out_of_blocks modifies it
-
-        if self.should_tick_move(move_velo) {
-            self.move_and_apply_friction(caller, move_velo);
-        }
-
-        if self.process_age_and_merge() {
-            self.mark_needs_sync(caller, original_velo);
-        }
+    fn tick(&self, caller: &dyn EntityBase, _server: &Server) {
+        self.tick_item(caller);
     }
 
     fn teleport(
@@ -1035,6 +1065,139 @@ mod tests {
     use pumpkin_data::{Enchantment, damage::DamageType};
     use pumpkin_nbt::compound::NbtCompound;
     use pumpkin_util::text::TextComponent;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn resting_drop_reacts_to_world_changes() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{Entity, ai::test_support};
+        use crate::world::BlockFlags;
+        use pumpkin_data::{Block, entity::EntityType};
+        use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        for x in [-1, 0] {
+            world.level.loaded_chunks.insert(
+                Vector2::new(x, 0),
+                pumpkin_world::chunk::ChunkData::empty_sync(x, 0),
+            );
+        }
+        let set = |x, y, state| {
+            world.set_block_state(&BlockPos::new(x, y, 0), state, BlockFlags::FORCE_STATE);
+        };
+        let pos = Vector3::new(0.5, 64.0, 0.5);
+        let item = ItemEntity::new_with_velocity(
+            Entity::new(world.clone(), pos, &EntityType::ITEM),
+            ItemStack::new(1, &Item::STONE),
+            Vector3::default(),
+            10,
+        );
+        let e = &item.entity;
+        let tick = || {
+            e.tick_count.fetch_add(1, Relaxed);
+            item.tick_item(&item);
+        };
+        set(0, 63, Block::STONE.default_state.id);
+        for _ in 0..80 {
+            tick();
+        }
+        assert_eq!(e.pos.load(), pos);
+        assert!(e.on_ground.load(Relaxed));
+        assert_eq!(item.item_age.load(Relaxed), 80);
+        assert_eq!(item.get_pickup_delay(), 0);
+        set(0, 63, Block::AIR.default_state.id);
+        for _ in 0..4 {
+            tick();
+        }
+        assert!(e.pos.load().y < pos.y);
+        e.set_pos(Vector3::new(-0.02, 64.0, 0.5));
+        e.velocity.store(Vector3::default());
+        assert!(e.item_in_air());
+        set(0, 64, Block::WATER.default_state.id);
+        assert!(!e.item_in_air());
+        tick();
+        assert!(e.touching_water.load(Relaxed));
+        set(0, 64, Block::AIR.default_state.id);
+        tick();
+        assert!(!e.touching_water.load(Relaxed));
+        assert_eq!(e.water_height.load(), 0.0);
+        set(-1, 64, Block::STONE.default_state.id);
+        assert!(!e.item_in_air());
+        world.level.shutdown().await;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn moving_drop_matches_unconditional_probes() -> Result<(), Box<dyn std::error::Error>> {
+        use crate::entity::{Entity, ai::test_support};
+        use crate::world::BlockFlags;
+        use pumpkin_data::{Block, entity::EntityType};
+        use pumpkin_util::math::{position::BlockPos, vector2::Vector2, vector3::Vector3};
+        use std::sync::atomic::Ordering::Relaxed;
+
+        let folder = tempfile::tempdir()?;
+        let world = test_support::world(&folder);
+        world.level.loaded_chunks.insert(
+            Vector2::new(0, 0),
+            pumpkin_world::chunk::ChunkData::empty_sync(0, 0),
+        );
+        for x in 0..16 {
+            world.set_block_state(
+                &BlockPos::new(x, 63, 2),
+                Block::STONE.default_state.id,
+                BlockFlags::FORCE_STATE,
+            );
+        }
+        let drop = || {
+            ItemEntity::new_with_velocity(
+                Entity::new(
+                    world.clone(),
+                    Vector3::new(1.75, 66.0, 2.5),
+                    &EntityType::ITEM,
+                ),
+                ItemStack::new(1, &Item::STONE),
+                Vector3::new(0.16, 0.1, 0.0),
+                10,
+            )
+        };
+        let fast = drop();
+        let reference = drop();
+        let a = &fast.entity;
+        let b = &reference.entity;
+        for tick in 1..=240 {
+            let phase = tick + a.entity_id;
+            a.tick_count.store(tick, Relaxed);
+            fast.tick_item(&fast);
+
+            // Replay the old probes even when the box contains only air.
+            b.tick_count.store(tick, Relaxed);
+            b.update_last_pos();
+            b.base_tick(&reference);
+            let original = b.velocity.load();
+            b.velocity
+                .store(reference.apply_fluid_drag_or_gravity(original));
+            reference.update_no_physics_and_push_out();
+            let motion = b.velocity.load();
+            if !b.on_ground.load(Relaxed)
+                || motion.horizontal_length_squared() > 1e-5
+                || phase % 4 == 0
+            {
+                reference.move_and_apply_friction(&reference, motion, false);
+            }
+            reference.mark_needs_sync(&reference, original, false);
+            assert_eq!(a.pos.load(), b.pos.load(), "tick {tick}");
+            assert_eq!(a.block_pos.load(), BlockPos::floored_v(a.pos.load()));
+            assert_eq!(a.velocity.load(), b.velocity.load());
+            assert_eq!(
+                a.velocity_dirty.swap(false, Relaxed),
+                b.velocity_dirty.swap(false, Relaxed)
+            );
+            assert_eq!(a.on_ground.load(Relaxed), b.on_ground.load(Relaxed));
+        }
+        assert!(a.on_ground.load(Relaxed));
+        world.level.shutdown().await;
+        Ok(())
+    }
 
     #[test]
     fn different_counts_merge_up_to_max_stack() {

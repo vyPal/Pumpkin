@@ -320,11 +320,69 @@ pub const fn smallest_encompassing_power_of_two(value: u32) -> u32 {
 #[inline]
 #[must_use]
 pub const fn floor_to_i32(value: f64) -> i32 {
+    #[cfg(target_arch = "riscv32")]
+    return floor_rv32(value);
+    #[cfg(not(target_arch = "riscv32"))]
+    floor_portable(value)
+}
+
+// Keep the ordinary path for large coordinates, infinities and NaNs.
+const fn floor_portable(value: f64) -> i32 {
     let truncated = value as i32;
     if value < truncated as f64 {
         truncated.saturating_sub(1)
     } else {
         truncated
+    }
+}
+
+/// Split binary64 into two RV32 words. Below 2^21 the integral part fits
+/// entirely in the high word. The low word only affects negative rounding.
+#[cfg(any(target_arch = "riscv32", test))]
+const fn floor_rv32(value: f64) -> i32 {
+    let high = (value.to_bits() >> 32) as u32;
+    let low = value.to_bits() as u32;
+    let magnitude = high & 0x7fff_ffff;
+    let negative = high >> 31 != 0;
+    let exponent = magnitude >> 20;
+    if exponent < 1023 {
+        return if negative && (magnitude | low) != 0 {
+            -1
+        } else {
+            0
+        };
+    }
+    if exponent > 1043 {
+        return floor_portable(value);
+    }
+    let fraction_bits = 1043 - exponent;
+    let mantissa = (high & 0x000f_ffff) | 0x0010_0000;
+    let integer = (mantissa >> fraction_bits) as i32;
+    if negative {
+        let remainder = low | (mantissa & ((1 << fraction_bits) - 1));
+        -integer - (remainder != 0) as i32
+    } else {
+        integer
+    }
+}
+
+#[test]
+fn rv32_floor_matches_saturating_floor() {
+    fn check(x: f64) {
+        assert_eq!(floor_rv32(x), x.floor() as i32, "{x:?}");
+    }
+    for k in -512..=512 {
+        let x = f64::from(k);
+        for v in [x, x.next_up(), x.next_down()] {
+            check(v);
+        }
+    }
+    for e in 0..=2047u64 {
+        for m in [0, 1, 0xffff_ffff, 1 << 32, (1 << 52) - 1] {
+            let v = f64::from_bits((e << 52) | m);
+            check(v);
+            check(-v);
+        }
     }
 }
 

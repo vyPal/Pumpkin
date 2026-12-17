@@ -2450,9 +2450,11 @@ impl Entity {
                 &self.entity_dimension.load(),
             ));
 
-            let floor_x = new_position.x.floor() as i32;
-            let floor_y = new_position.y.floor() as i32;
-            let floor_z = new_position.z.floor() as i32;
+            let Vector3 {
+                x: floor_x,
+                y: floor_y,
+                z: floor_z,
+            } = BlockPos::floored_v(new_position).0;
 
             let block_pos = self.block_pos.load();
             let block_pos_vec = block_pos.0;
@@ -7127,6 +7129,24 @@ impl Entity {
 
 impl Entity {
     pub(crate) fn base_tick(&self, caller: &dyn EntityBase) {
+        self.base_tick_inner(caller, false);
+    }
+
+    /// The unshrunk box covers both the fluid and push-out probes. Check
+    /// live states every tick, including across chunk seams and after edits.
+    fn item_in_air(&self) -> bool {
+        let bounds = self.bounding_box.load();
+        let min = bounds.min_block_pos();
+        let max = BlockPos::floored_v(bounds.max);
+        let world = self.world.load();
+        BlockPos::iterate(min, max).all(|pos| {
+            world
+                .get_block_state_if_loaded(&pos)
+                .is_some_and(pumpkin_data::BlockState::is_air)
+        })
+    }
+
+    fn base_tick_inner(&self, caller: &dyn EntityBase, item: bool) -> bool {
         // Recomputed during movement/block-collision handling in the same tick.
         let was_in_powder_snow = self.is_in_powder_snow.load(Ordering::Relaxed);
         self.was_in_powder_snow
@@ -7134,7 +7154,14 @@ impl Entity {
         self.is_in_powder_snow.store(false, Ordering::Relaxed);
 
         self.tick_portal(caller);
-        self.update_fluid_state(caller);
+        // Keep the full fluid transition when an item has just left a fluid.
+        let dry_air = item
+            && !self.touching_water.load(Ordering::SeqCst)
+            && !self.touching_lava.load(Ordering::SeqCst)
+            && self.item_in_air();
+        if !dry_air {
+            self.update_fluid_state(caller);
+        }
         self.check_out_of_world(caller);
         let fire_ticks = self.fire_ticks.load(Ordering::Relaxed);
 
@@ -7166,6 +7193,7 @@ impl Entity {
                 .store(riding_cooldown - 1, Ordering::Relaxed);
         }
         self.first_tick.store(false, Ordering::Relaxed);
+        dry_air
     }
 }
 
